@@ -1,0 +1,28 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "isard-mcp"
+version = "0.1.0"
+description = "A read-only MCP server for IsardVDI desktops"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = ["mcp>=1.26,<2", "pydantic>=2.7,<3"]
+
+[project.scripts]
+isard-mcp = "isard_mcp.server:main"
+
+[tool.hatch.build.targets.wheel.force-include]
+"cli/bin/isardvdi" = "isard_mcp/isardvdi"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+exclude = ["cli", ".venv", "dist"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+ignore = ["E501"]

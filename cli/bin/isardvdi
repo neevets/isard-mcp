@@ -1,0 +1,3591 @@
+#!/usr/bin/env bash
+# isardvdi - CLI for managing IsardVDI virtual desktops via the REST API.
+
+set -eu -o pipefail
+shopt -s inherit_errexit 2>/dev/null || true
+
+CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/isardvdi-cli"
+CONF_FILE="$CONF_DIR/config"
+PROFILE_DIR="$CONF_DIR/browser-profile"
+HELPER="${ISARDVDI_SSO_HELPER:-${XDG_DATA_HOME:-$HOME/.local/share}/isardvdi-cli/sso_login.py}"
+BROWSER_HELPER="$(dirname "$HELPER")/browser_token.py"
+CLIPBOARD_HELPER="$(dirname "$HELPER")/secret_clipboard.py"
+QR_HELPER="$(dirname "$HELPER")/secret_qr.py"
+TOKEN_FILE="$CONF_DIR/token"
+APIKEY_FILE="$CONF_DIR/apikey"
+VPN_FILE="$CONF_DIR/isard-vpn.conf"
+RENEW_STAMP="$CONF_DIR/renew-attempt"
+VPN_ROUTES_FILE="$CONF_DIR/vpn-routes"   # the server's VPN routes, as accepted
+BASTION_HOST_FILE="$CONF_DIR/bastion-host"   # the bastion host:port, as accepted
+WEB_SESSION_FILE="$CONF_DIR/web-session"     # a web session pushed from your other computer
+UPDATE_STAMP="$CONF_DIR/update-check"        # when a newer version was last looked for
+GITHUB_REPO="jvidal86/isardvdi-cli"
+INSTALLED_COMMIT_FILE="$(dirname "$HELPER")/installed-commit"   # written by install.sh
+KEY_DAYS=90      # default API key lifetime (server maximum: 365)
+RENEW_DAYS=30    # renew automatically when the key has less than this left
+WARN_DAYS=14     # ... and warn when renewing keeps failing
+START_TIMEOUT="${ISARDVDI_START_TIMEOUT:-180}"
+MEDIA_TIMEOUT="${ISARDVDI_MEDIA_TIMEOUT:-3600}"
+UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+# Name rule of the web UI's desktop/media/template forms (4-50 chars).
+NAME_RE='^[-_àèìòùáéíóúñçÀÈÌÒÙÁÉÍÓÚÑÇ .a-zA-Z0-9]{4,50}$'
+# Schedules: their list, their run log, and the systemd user units that run them.
+SCHED_FILE="$CONF_DIR/schedules.json"
+SCHED_LOG="$CONF_DIR/schedule.log"
+SYSTEMD_USER_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+SCHED_NAME_RE='^[a-z0-9][a-z0-9-]{0,31}$'
+# Phone pushes for class starts that failed, through ntfy (https://ntfy.sh): NTFY_URL=https://host/topic
+# and optionally NTFY_TOKEN=tk_..., mode 600. The topic name is a secret (anyone who knows it reads it).
+NTFY_FILE="$CONF_DIR/ntfy.conf"
+DAYS=(Mon Tue Wed Thu Fri Sat Sun)
+# Extra ssh options placed before the destination ('tunnel' sets them), and what to print just
+# before ssh runs, once every check has passed.
+SSH_PRE=()
+SSH_NOTE=""
+# Set only by 'apikey create --from-browser'. Unset first so an inherited (exported) value is
+# never used, and the plain assignment later stays out of child processes' environments.
+# _ISARDVDI_LOGIN_TOKEN is internal too: inherited, it would force a SAML login.
+unset PORTAL_JWT _ISARDVDI_LOGIN_TOKEN
+
+err() { printf '%s\n' "$*" >&2; }
+die() { err "$*"; exit 1; }
+
+require() { command -v "$1" >/dev/null 2>&1 || die "Missing dependency: $1"; }
+require curl
+require jq
+require python3
+
+# Server data is untrusted on the way to the terminal: strip control characters (escape
+# sequences can rewrite the screen, set the clipboard, ...). JQ_CLEAN is the same for jq output.
+sanitize() { printf '%s' "$*" | LC_ALL=C tr -d '\000-\010\013-\037\177' | LC_ALL=C sed ':a;s/\xc2[\x80-\x9f]//g;ta'; }
+JQ_CLEAN='def clean: tostring | gsub("\\p{Cc}"; "?");'
+# Name matching, case-insensitive, for any value (null and numbers included): $x | has_text($q)
+# when $x contains $q, $x | is_text($q) when it equals it.
+JQ_MATCH='def lc: (. // "") | tostring | ascii_downcase;
+          def has_text($q): lc | contains($q | ascii_downcase);
+          def is_text($q): lc == ($q | ascii_downcase);'
+ID_RE='^[A-Za-z0-9_-]{1,64}$'   # a server id that may go into a URL (no / . { } [ ])
+
+valid_url() { [[ "$1" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]]; }
+valid_ipv4() { [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; }
+valid_port() { [[ "$1" =~ ^[0-9]{1,5}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
+check_name() { [[ "$1" =~ $NAME_RE ]] || die "Invalid name \"$1\": 4-50 letters, digits, spaces, . _ -"; }
+fmt_epoch() { [[ "$1" =~ ^[0-9]+(\.[0-9]+)?$ ]] && date -d "@$1" '+%F %R' || echo "unknown"; }
+
+# Asks on the terminal (not stdin, which may be a pipe). $1=question. -y skips it (the caller).
+confirm() {
+    local ans
+    { [[ -r /dev/tty ]] && : < /dev/tty; } 2>/dev/null || die "No terminal to confirm on: add -y."
+    printf '%s [y/N] ' "$1" > /dev/tty
+    read -r ans < /dev/tty || ans=""
+    [[ "$ans" =~ ^[yYsS] ]]   # s: sí
+}
+
+private_path() {
+    # Refuse a path another user owns; remove group/other permissions from ours (like ssh does).
+    # Nobody else may read our secrets, or write the config, which is sourced as shell code.
+    [[ -e "$1" ]] || return 0
+    [[ -O "$1" ]] || die "Refusing to use $1: it is owned by another user."
+    if [[ -n $(find "$1" -maxdepth 0 -perm /077) ]]; then
+        chmod go-rwx "$1"
+        err "Fixed the permissions of $1 (other users could access it)."
+    fi
+}
+
+secure_conf() {
+    local f
+    for f in "$CONF_DIR" "$CONF_FILE" "$TOKEN_FILE" "$APIKEY_FILE" "$VPN_FILE" "$PROFILE_DIR" "$WEB_SESSION_FILE"; do
+        private_path "$f"
+    done
+}
+
+write_secret() {
+    # write_secret FILE < CONTENT. Atomic and mode 600, even when FILE already existed with
+    # looser permissions (a plain '>' keeps the old mode).
+    local tmp
+    mkdir -p "$CONF_DIR"
+    chmod 700 "$CONF_DIR"
+    tmp=$(umask 077; mktemp "$1.XXXXXX")
+    if ! { cat > "$tmp" && mv -f "$tmp" "$1"; }; then
+        rm -f "$tmp"
+        die "Could not write $1"
+    fi
+}
+
+# The API key and the login token live in the system keyring (Secret Service, via secret-tool)
+# when there is one, else in a private file. "<file>.in-keyring" (it holds no secret) records
+# that the keyring has it, so a locked or unreachable keyring is an error instead of "no key",
+# which would fall back to a sign-in and log the web browser out.
+keyring_ok() { [[ "${ISARDVDI_KEYRING:-1}" != 0 ]] && keyring_running; }   # store secrets there?
+
+keyring_running() {
+    # Use only a keyring service that is already running. Asking a session without one (WSL,
+    # servers) starts a keyring daemon that waits for an unlock nobody sees: every command hangs.
+    [[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]] || return 1
+    command -v secret-tool >/dev/null 2>&1 || return 1
+    if command -v gdbus >/dev/null 2>&1; then
+        [[ $(timeout --foreground 5 gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+            --method org.freedesktop.DBus.NameHasOwner org.freedesktop.secrets 2>/dev/null) == "(true,)" ]]
+    elif command -v dbus-send >/dev/null 2>&1; then   # Ubuntu 22.04/WSL often lacks gdbus
+        [[ $(timeout --foreground 5 dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus \
+            org.freedesktop.DBus.NameHasOwner string:org.freedesktop.secrets 2>/dev/null) == *"boolean true"* ]]
+    else
+        return 1   # can't tell whether it runs: files are safer than a possible hang
+    fi
+}
+# 60 s leaves time to type the keyring password when it asks to be unlocked. --foreground keeps
+# Ctrl-C working (timeout otherwise runs the command in its own process group).
+keyring() { timeout --foreground 60 secret-tool "$@" 2>/dev/null; }
+secret_exists() { [[ -f "$2" || -f "$2.in-keyring" ]]; }
+
+secret_load() {
+    # secret_load NAME FILE. Stdout: the secret. Returns 1 if there is none, 2 if the keyring
+    # has it but can't be read.
+    local v
+    if [[ -f "$2.in-keyring" ]]; then
+        keyring_running || return 2
+        v=$(keyring lookup service isardvdi-cli item "$1") && [[ -n "$v" ]] || return 2
+        printf '%s' "$v"
+    elif [[ -f "$2" ]]; then
+        cat "$2"
+    else
+        return 1
+    fi
+}
+
+secret_save() {
+    # secret_save NAME FILE < SECRET. Into the keyring if possible, else into FILE (mode 600).
+    local v
+    v=$(cat)
+    # Read it back before deleting the file: a secret must never be lost to a half-working keyring.
+    if keyring_ok && printf '%s' "$v" | keyring store --label="isardvdi-cli $1" service isardvdi-cli item "$1" \
+            && [[ "$(keyring lookup service isardvdi-cli item "$1")" == "$v" ]]; then
+        : | write_secret "$2.in-keyring" || return 1   # marker first: never a key without one
+        rm -f "$2"
+    else
+        # Explicit "|| return": write_secret's die only ends its side of the pipe, and set -e is
+        # off in many callers' contexts. Without the file, the keyring copy must stay.
+        printf '%s' "$v" | write_secret "$2" || return 1
+        # Then remove the older copy from the keyring, or forget/revoke would miss it.
+        if [[ -f "$2.in-keyring" ]] && ! { keyring_running && keyring clear service isardvdi-cli item "$1"; }; then
+            err "Note: an older '$1' may remain in the keyring (item 'isardvdi-cli $1')."
+        fi
+        rm -f "$2.in-keyring"
+    fi
+}
+
+secret_clear() {
+    # secret_clear NAME FILE
+    if [[ -f "$2.in-keyring" ]] && ! { keyring_running && keyring clear service isardvdi-cli item "$1"; }; then
+        err "Could not remove '$1' from the keyring (is it locked?). Remove the item"
+        err "'isardvdi-cli $1' with your keyring manager."
+    fi
+    rm -f "$2" "$2.in-keyring"
+}
+
+secret_where() { if [[ -f "$2.in-keyring" ]]; then echo "the system keyring"; else echo "$2"; fi; }
+
+migrate_secrets() {
+    # Older versions kept the API key and the token in files: move them into the keyring.
+    keyring_ok || return 0
+    local name file value
+    for name in apikey token; do
+        file="$CONF_DIR/$name"
+        [[ -f "$file" && ! -f "$file.in-keyring" ]] || continue
+        value=$(cat "$file")
+        printf '%s' "$value" | secret_save "$name" "$file"
+        [[ ! -f "$file.in-keyring" ]] || err "Moved $file into the system keyring."
+    done
+}
+
+load_config() {
+    [[ -f "$CONF_FILE" ]] || die "No config found. Run: isardvdi init"
+    # secure_conf has already run (main dispatch), so the file is ours and private.
+    # shellcheck disable=SC1090
+    . "$CONF_FILE"
+    [[ -n "${URL:-}" ]] || die "Config $CONF_FILE missing URL. Run: isardvdi init"
+    # Tokens are only ever sent over HTTPS.
+    valid_url "$URL" || die "Config URL must look like https://host (got: $(sanitize "$URL")). Run: isardvdi init"
+}
+
+check_helper() {
+    # check_helper FILE. Helpers run with our credentials: nobody else may be able to change them.
+    local p
+    for p in "$1" "$(dirname "$1")"; do
+        [[ -e "$p" ]] || die "Helper not found: $1 (reinstall isardvdi-cli)"
+        if [[ -O "$p" ]]; then
+            [[ -z $(find "$p" -maxdepth 0 -perm /022) ]] || chmod go-w "$p"
+        elif [[ $(stat -c %u "$p") != 0 || -n $(find "$p" -maxdepth 0 -perm /022) ]]; then
+            die "Refusing to run $1: $p is writable by, or owned by, another user."
+        fi
+    done
+}
+
+sso_login() {
+    # Stdout: raw JWT. Pass --visible for an interactive browser sign-in.
+    check_helper "$HELPER"
+    python3 "$HELPER" --url "$URL" --profile "$PROFILE_DIR" --user "${USERNAME:-}" "$@"
+}
+
+do_login() {
+    # Stdout: raw JWT. Corporate login is SAML (Microsoft): first try a silent refresh through the
+    # saved browser profile; if Microsoft wants the password again, open the browser (terminal only).
+    local jwt rc=0
+    jwt=$(sso_login) || rc=$?
+    if [[ $rc -eq 4 ]]; then
+        rc=0; jwt=$(sso_login) || rc=$?   # one silent retry: a stale browser lock/redirect can fail once
+    fi
+    if [[ $rc -eq 4 ]]; then
+        if [[ -t 0 && -t 2 ]]; then
+            err "Silent sign-in not possible; opening the browser..."
+            jwt=$(sso_login --visible) || return 1
+        elif secret_exists apikey "$APIKEY_FILE"; then
+            err "Microsoft wants an interactive sign-in. Use instead: isardvdi apikey create --from-browser"
+            return 1
+        else
+            err "Sign-in expired. Run: isardvdi login"
+            return 1
+        fi
+    elif [[ $rc -ne 0 ]]; then
+        err "Login failed (helper exit $rc)."
+        return 1
+    fi
+    printf '%s' "$jwt"
+}
+
+jwt_payload() {
+    # Stdout: the decoded payload (JSON) of a JWT, or nothing if it can't be decoded.
+    local p
+    p=$(printf '%s' "$1" | cut -d. -f2 | tr '_-' '/+')
+    case $((${#p} % 4)) in 2) p="$p==" ;; 3) p="$p=" ;; esac
+    printf '%s' "$p" | base64 -d 2>/dev/null | jq -c 'objects' 2>/dev/null || true
+}
+
+jwt_exp() {
+    # Stdout: the "exp" claim (epoch seconds) of a JWT as an integer, or nothing. Never pass a
+    # claim to bash arithmetic unchecked: [[ x -le y ]] evaluates x as code ("a[$(cmd)]" runs cmd).
+    local exp
+    exp=$(jwt_payload "$1" | jq -r '.exp | numbers | floor' 2>/dev/null || true)
+    [[ "$exp" =~ ^[0-9]{1,12}$ ]] && printf '%s' "$exp"
+    return 0
+}
+
+# An API key has its own pseudo-session ("api-key"), so using it never creates or revokes a
+# login session. Login sessions are one per user: every SAML login logs out the web browser.
+# _ISARDVDI_LOGIN_TOKEN=1 forces the login token (needed to create an API key).
+using_apikey() { [[ -z "${_ISARDVDI_LOGIN_TOKEN:-}" ]] && secret_exists apikey "$APIKEY_FILE"; }
+apikey_exp() { jwt_exp "$(secret_load apikey "$APIKEY_FILE" || true)"; }
+apikey_expired() { local exp; exp=$(apikey_exp); [[ "$exp" =~ ^[0-9]+$ ]] && (( exp <= $(date +%s) )); }
+
+get_jwt() {
+    load_config
+    if [[ -n "${PORTAL_JWT:-}" ]]; then
+        printf '%s' "$PORTAL_JWT"
+        return
+    fi
+    local jwt exp
+    if using_apikey; then
+        jwt=$(secret_load apikey "$APIKEY_FILE") \
+            || die "The API key is in the system keyring, which can't be read now (locked, or no
+desktop session, e.g. over SSH). Unlock the keyring, or run this from your desktop session."
+        exp=$(jwt_exp "$jwt")
+        [[ "$exp" =~ ^[0-9]+$ ]] || die "The stored API key is not valid (no expiry date). Open the portal in
+your browser and run: isardvdi apikey create --from-browser"
+        if (( exp <= $(date +%s) )); then
+            die "API key expired on $(fmt_epoch "$exp"). Open the portal in your browser, then run:
+    isardvdi apikey create --from-browser
+(or 'isardvdi apikey revoke' to go back to SAML sign-ins)"
+        fi
+        printf '%s' "$jwt"
+        return
+    fi
+    # A cached login token is reused until 5 minutes before it expires.
+    if jwt=$(secret_load token "$TOKEN_FILE" 2>/dev/null); then
+        exp=$(jwt_exp "$jwt")
+        if [[ "$exp" =~ ^[0-9]+$ ]] && (( exp > $(date +%s) + 300 )); then
+            printf '%s' "$jwt"
+            return
+        fi
+    fi
+    [[ "${1:-}" != --cached ]] || die "No current session. Sign in with isardvdi login."
+    jwt=$(do_login) || exit 1
+    printf '%s' "$jwt" | secret_save token "$TOKEN_FILE"
+    printf '%s' "$jwt"
+}
+
+api_call() {
+    # api_call METHOD PATH [JSON-BODY]. With a login token, auto-retries once on HTTP 401:
+    # IsardVDI revokes the session when the same user logs in elsewhere (e.g. the web browser).
+    load_config
+    local method="$1" path="$2" data="${3:-}" resp status body attempt jwt
+    # "$URL$path" with a path like ".evil.com/x" or "@evil.com/x" would send the token elsewhere.
+    [[ "$path" =~ ^/[^[:space:][:cntrl:]]*$ ]] || die "Invalid API path: $(sanitize "$path") (must start with /)"
+    local body_args=()
+    [[ -n "$data" ]] && body_args=(-H "Content-Type: application/json" --data-binary "$data")
+    for attempt in 1 2; do
+        jwt=$(get_jwt) || return 1
+        # The header comes from a file descriptor, not argv: argv is world-readable in ps/proc,
+        # and an API key is valid for up to a year.
+        local curl_rc=0
+        resp=$(curl -sS -X "$method" -w '\n%{http_code}' \
+            --proto =https --connect-timeout 15 --max-time 120 --globoff \
+            -H @<(printf 'Authorization: Bearer %s\n' "$jwt") \
+            "${body_args[@]}" \
+            "$URL$path") || curl_rc=$?
+        status="${resp##*$'\n'}"
+        body="${resp%$'\n'*}"
+        if [[ $curl_rc -ne 0 ]]; then status=000; body="network error (curl exit $curl_rc)"; fi
+        # Never fall back to a SAML login from a portal token or an API key: that would log the
+        # web browser out.
+        if [[ "$status" == "401" || "$status" == "403" ]] && [[ -n "${PORTAL_JWT:-}" ]]; then
+            die "The portal rejected the browser token (HTTP $status): $(sanitize "$body")
+Copy a fresh cookie value right before pasting and retry."
+        fi
+        if [[ "$status" == "401" ]] && using_apikey; then
+            die "$(apikey_rejected "$body")"
+        fi
+        if [[ "$status" == "401" && $attempt -eq 1 ]]; then
+            err "JWT rejected — refreshing and retrying..."
+            secret_clear token "$TOKEN_FILE"
+            continue
+        fi
+        break
+    done
+    if [[ "$status" != 2* ]]; then
+        err "HTTP $status on $method $path: $(sanitize "$body")"
+        # 75 (EX_TEMPFAIL): worth retrying (no answer, or a server error); 1: it won't get better.
+        [[ "$status" == 000 || "$status" == 5* ]] && return 75
+        return 1
+    fi
+    printf '%s' "$body"
+}
+
+poll() {
+    # poll CMD... Stdout: CMD's output, or nothing after a temporary failure (network, HTTP 5xx),
+    # so a wait can try again. Any other failure (rejected key, failed sign-in, 4xx) ends the
+    # command: retrying those would only repeat them, sign-ins included.
+    # Callers must check: x=$(poll ...) || exit $? (set -e is off inside "if" and "||").
+    local out rc=0
+    out=$("$@") || rc=$?
+    [[ $rc -eq 0 || $rc -eq 75 ]] || return "$rc"
+    printf '%s' "$out"
+}
+api_get() { api_call GET "$1"; }
+# The description_code of an API error message (as api_call prints it), or nothing.
+api_error_code() {
+    grep -oE '"description_code": ?"[a-z_]+"' <<< "$1" | grep -oE '[a-z_]+"$' | tr -d '"' || true
+}
+
+# What to say when the portal refuses the API key (HTTP 401, response body $1). The portal keeps
+# ONE key per account and answers api_key_revoked to any other: a newer key was made somewhere
+# (another computer, the portal's profile page), or this one was revoked. Creating yet another key
+# here would stop that one too, so copying it comes first. The first line stands alone: it is
+# what 'schedule run' logs.
+APIKEY_REVOKED_MSG="The portal no longer accepts this API key: a newer key was made for your account (it keeps only one)."
+apikey_rejected() {
+    if [[ $(api_error_code "$1") == api_key_revoked ]]; then
+        printf '%s\n' "$APIKEY_REVOKED_MSG
+It was made on another computer or in the portal's profile page, or this key was revoked.
+Copy the current key from the computer that has it: isardvdi apikey pull
+Or make a new one here; that stops the copies on your other devices (the phone app's too):
+    isardvdi apikey create --from-browser"
+    else
+        printf '%s\n' "API key rejected (HTTP 401). Create a new one with: isardvdi apikey create --from-browser"
+    fi
+}
+
+list_desktops_json() { api_get "/api/v4/items/desktops" | jq '.desktops'; }
+desktop_detail_json() { api_get "/api/v4/item/desktop/$1/get-info"; }
+# The list endpoint matches the web UI and reports status/ip reliably during transitions.
+# Use this for status+ip lookups (start/ssh polling).
+desktop_from_list() { list_desktops_json | jq --arg id "$1" '.[] | select(.id == $id)'; }
+
+pick_by_name() {
+    # pick_by_name KIND JSON-ARRAY QUERY [FIELD] [ID-RE]. Prints the id of the one item whose id
+    # equals QUERY or whose FIELD (default: name) contains it, case-insensitive; an exact match
+    # wins over substrings. Dies listing the candidates when there are none or several, or when
+    # the id doesn't match ID-RE (default: letters, digits, - and _).
+    local kind="$1" json="$2" query="$3" field="${4:-name}" id_re="${5:-$ID_RE}" matches count
+    matches=$(printf '%s' "$json" | jq -r --arg q "$query" --arg f "$field" "$JQ_CLEAN$JQ_MATCH"'
+        ([.[] | select(.id == $q or (.[$f] | is_text($q)))] | unique_by(.id)) as $exact
+        | (if ($exact | length) == 1 then $exact
+           else [.[] | select(.[$f] | has_text($q))] | unique_by(.id) end)
+        | .[] | [.id, .[$f]] | map(clean) | @tsv') || die "Unexpected answer from the server (not a list of ${kind}s)."
+    count=$(printf '%s' "$matches" | grep -c . || true)
+    if [[ "$count" == "0" ]]; then
+        die "No $kind matches \"$query\""
+    elif [[ "$count" != "1" ]]; then
+        err "Multiple ${kind}s match \"$query\":"
+        printf '%s\n' "$matches" >&2
+        die "Be more specific (try the full name or the id)."
+    fi
+    local id
+    id=$(printf '%s' "$matches" | cut -f1)
+    # Server ids go into URLs and messages.
+    [[ "$id" =~ $id_re ]] || die "The server returned an invalid $kind id: $(sanitize "$id")"
+    printf '%s' "$id"
+}
+
+list_deployments_json() { api_get "/api/v4/items/deployments" | jq '.deployments // .'; }
+# The videowall endpoint returns every desktop of a deployment (with its student) in one call.
+deployment_desktops_json() { api_get "/api/v4/item/deployment/$1/videowall" | jq '.desktops // []'; }
+
+match_one() {
+    # match_one WHAT QUERY FIELD < JSON-ARRAY. pick_by_name on stdin, for UUID ids only: these
+    # (students' desktops, deployments) go into URLs and ssh options.
+    local json
+    json=$(cat)
+    pick_by_name "$1" "$json" "$2" "$3" "$UUID_RE"
+}
+
+find_deployment() {
+    local query="$1"
+    if [[ "$query" =~ $UUID_RE ]]; then
+        printf '%s' "$query"
+        return
+    fi
+    list_deployments_json | match_one deployment "$query" name
+}
+
+# Server fields on their way in: the state is shown to the user, the IP reaches a shell and ssh.
+desktop_state() { printf '%s' "$1" | jq -r "$JQ_CLEAN"' .status // "unknown" | clean' 2>/dev/null || echo unknown; }
+desktop_ip() {
+    local ip
+    ip=$(printf '%s' "$1" | jq -r '.ip // "null" | tostring' 2>/dev/null || echo null)
+    if valid_ipv4 "$ip"; then printf '%s' "$ip"; else echo null; fi
+}
+
+find_desktop() {
+    if [[ "$1" =~ $UUID_RE ]]; then
+        printf '%s' "$1"
+        return
+    fi
+    local id
+    id=$(pick_by_name desktop "$(list_desktops_json)" "$1") || exit 1
+    [[ "$id" =~ $UUID_RE ]] || die "The server returned an invalid desktop id: $(sanitize "$id")"
+    printf '%s' "$id"
+}
+
+# Media: your own plus the media other users shared with you, tagged with .source.
+media_json() {
+    # Plain command substitutions: a failure inside <(...) would never be seen. Media shared with
+    # you are optional (some roles or servers lack the endpoint): without them, only yours.
+    local mine shared
+    mine=$(api_get "/api/v4/items/media") || return $?
+    shared=$(api_get "/api/v4/items/media/get-shared" 2>/dev/null) || shared='{}'
+    jq -e 'type == "object"' >/dev/null 2>&1 <<< "$shared" || shared='{}'
+    jq -n --argjson a "$mine" --argjson b "$shared" \
+        '(($a.media // []) | map(. + {source: "mine"})) + (($b.media // []) | map(. + {source: "shared"}))'
+}
+find_media() {
+    # Your own media win: a shared item named like yours must not stand in for it.
+    local all mine id
+    all=$(media_json)
+    mine=$(printf '%s' "$all" | jq '[.[] | select(.source == "mine")]')
+    local rc=0
+    printf '%s' "$mine" | jq -e --arg q "$1" "$JQ_MATCH"'any(.[]; .id == $q or (.name | has_text($q)))' >/dev/null || rc=$?
+    case $rc in
+        0) pick_by_name "media item" "$mine" "$1"; return ;;
+        1) ;;   # none of yours matches: look at the shared ones
+        *) die "Could not read your media list." ;;
+    esac
+    id=$(pick_by_name "media item" "$(printf '%s' "$all" | jq '[.[] | select(.source == "shared")]')" "$1") || exit 1
+    err "Using media shared by another user: $(printf '%s' "$all" | jq -r --arg id "$id" "$JQ_CLEAN"'
+        .[] | select(.id == $id) | .name | clean') ($id)"
+    printf '%s' "$id"
+}
+templates_json() { api_get "/api/v4/items/templates" | jq '.templates? // .'; }
+find_group() {
+    # Group search used by the web UI's sharing picker (works for non-admin roles). Exact name or
+    # id only: a prefix like "ASIX" must not quietly share with "ASIX2 Mati".
+    local found exact id
+    found=$(api_call POST "/api/v4/items/alloweds/term/groups" \
+        "$(jq -nc --arg t "$1" '{table: "groups", term: $t}')") || exit 1
+    exact=$(printf '%s' "$found" | jq --arg q "$1" "$JQ_MATCH"'[.[] | select(.id == $q or (.name | is_text($q)))]') \
+        || die "Unexpected answer to the group search."
+    if [[ $(jq length <<< "$exact") != 1 ]]; then
+        err "No single group named exactly \"$1\". Groups found:"
+        err "$(printf '%s' "$found" | jq -r "$JQ_CLEAN"' .[] | [.name, .id] | map(clean) | @tsv' 2>/dev/null)"
+        die "Use the exact name or the id."
+    fi
+    id=$(pick_by_name group "$exact" "$1") || exit 1
+    err "Sharing with group: $(jq -r "$JQ_CLEAN"' .[0].name | clean' <<< "$exact") ($id)"
+    printf '%s' "$id"
+}
+
+
+vpn_iface() { basename "$VPN_FILE" .conf; }
+
+# The desktop a command acts on: <desktop> (yours, by name or id; any id works) or
+# <deployment> <student> (a student's desktop in a deployment you own). Sets TARGET_ID,
+# TARGET_DEP (that deployment, else empty) and TARGET_OWN (1 when the desktop is yours).
+# Call it directly, not in $(...): it sets these variables in the caller's shell.
+resolve_target() {
+    # Explicit exits: called as "resolve_target ... || die", set -e is off in here.
+    TARGET_DEP="" TARGET_OWN=0 TARGET_ID=""
+    local list own
+    case $# in
+        1) list=$(list_desktops_json) || exit 1
+           if [[ "$1" =~ $UUID_RE ]]; then
+               TARGET_ID="$1"
+               if ! jq -e --arg id "$1" 'any(.[]; .id == $id)' <<< "$list" >/dev/null; then
+                   bastion_alias "$1" "$list"
+               fi
+           else
+               TARGET_ID=$(pick_by_name desktop "$list" "$1" name "$UUID_RE") || exit 1
+           fi ;;
+        2) TARGET_DEP=$(find_deployment "$1") || exit 1
+           TARGET_ID=$(deployment_desktops_json "$TARGET_DEP" | match_one "student desktop" "$2" user_name) || exit 1
+           list=$(list_desktops_json) || exit 1 ;;
+        *) return 2 ;;
+    esac
+    [[ "$TARGET_ID" =~ $UUID_RE ]] || die "Invalid desktop id: $(sanitize "$TARGET_ID")"
+    own=$(jq --arg id "$TARGET_ID" 'any(.[]; .id == $id)' <<< "$list") || exit 1
+    [[ "$own" == true ]] && TARGET_OWN=1
+    return 0
+}
+
+# bastion_alias ID LIST. An id that isn't one of your desktops may be a desktop's bastion SSH id
+# (the user of "ssh <id>@bastion...", in ~/.ssh/config): with it the server answers 403
+# not_enough_rights_desktop, which reads like a permissions problem. If it is one, use that
+# desktop's id instead (sets TARGET_ID) and say so. Best effort: any error leaves TARGET_ID as is.
+bastion_alias() {
+    local desktop name
+    desktop=$(api_get "/api/v4/items/bastions" 2>/dev/null \
+        | jq -r --arg id "$1" 'if type == "array" then (.[] | select(.id == $id) | .desktop_id // empty) else empty end' \
+            2>/dev/null | head -1) || return 0
+    [[ "$desktop" =~ $UUID_RE ]] || return 0
+    name=$(jq -r --arg id "$desktop" '.[] | select(.id == $id) | .name // ""' <<< "$2" 2>/dev/null) || name=""
+    err "$1 is the bastion SSH id of desktop \"$(sanitize "${name:-$desktop}")\"; using its desktop id $desktop."
+    TARGET_ID="$desktop"
+}
+
+# The target's current state and IP. Your own desktops come from your list; a student's from
+# its deployment's list (get-info reports no IP for them). A student's desktop given by id
+# alone has no known deployment: get-info then gives its state only.
+desktop_now() {
+    if [[ $TARGET_OWN -eq 1 ]]; then
+        desktop_from_list "$TARGET_ID"
+    elif [[ -n "$TARGET_DEP" ]]; then
+        deployment_desktops_json "$TARGET_DEP" | jq --arg id "$TARGET_ID" '.[] | select(.id == $id)'
+    else
+        desktop_detail_json "$TARGET_ID"
+    fi
+}
+
+wait_target() {
+    # wait_target TIMEOUT NEED_IP. Waits for the target to be Started (and, if NEED_IP=1, to
+    # have an IP). Stdout: the IP, or "null". Returns 124 on timeout.
+    local timeout="$1" need_ip="$2" start=$SECONDS shown=-10 d state ip last_state=""
+    while (( SECONDS - start < timeout )); do
+        d=$(poll desktop_now) || exit $?
+        state=$(desktop_state "$d")
+        ip=$(desktop_ip "$d")
+        if [[ "$state" == Started ]] && [[ $need_ip -eq 0 || "$ip" != null ]]; then
+            printf '%s' "$ip"
+            return 0
+        fi
+        if [[ "$state" != "$last_state" ]] || (( SECONDS - start - shown >= 10 )); then
+            printf '  [%3ds/%ds] state=%s ip=%s\n' "$((SECONDS - start))" "$timeout" "$state" "$ip" >&2
+            last_state="$state" shown=$((SECONDS - start))
+        fi
+        sleep 1
+    done
+    return 124
+}
+
+ensure_started() {
+    # ensure_started NO_START NEED_IP. Starts TARGET_ID if it is Stopped or Failed (refused when
+    # NO_START=1), then waits until it is Started, and has its IP when NEED_IP=1. Stdout: the IP,
+    # or "null". Returns 124 on timeout, for the caller to say what to check.
+    # Explicit exits: callers use "ip=$(ensure_started ...) || rc=$?", where set -e is off.
+    local no_start="$1" need_ip="$2" d state ip
+    d=$(desktop_now) || exit $?
+    state=$(desktop_state "$d")
+    ip=$(desktop_ip "$d")
+    if [[ "$state" == Started ]] && [[ $need_ip -eq 0 || "$ip" != null ]]; then
+        printf '%s' "$ip"
+        return 0
+    fi
+    if [[ "$state" != Started ]]; then
+        [[ $no_start -eq 0 ]] || die "Desktop not Started (state=$state). --no-start requested, refusing to start."
+        if [[ "$state" == Stopped || "$state" == Failed ]]; then
+            echo "Desktop is $state — starting it..." >&2
+            api_call PUT "/api/v4/item/desktop/$TARGET_ID/start" >/dev/null || exit $?
+        else
+            echo "Desktop is $state — waiting for it to come up..." >&2
+        fi
+    fi
+    wait_target "$START_TIMEOUT" "$need_ip"
+}
+
+cmd_init() {
+    local url username ssh_user jwt
+    read -rp "IsardVDI URL [https://elmeuescriptori.gestioeducativa.gencat.cat]: " url
+    url="${url:-https://elmeuescriptori.gestioeducativa.gencat.cat}"
+    read -rp "Corporate account (email, used to pick it at Microsoft) []: " username
+    read -rp "Default SSH user on desktops [isard]: " ssh_user
+    ssh_user="${ssh_user:-isard}"
+    url="${url%/}"
+    valid_url "$url" || die "The URL must look like https://host (no path): tokens are only sent over HTTPS."
+
+    {
+        printf 'URL=%q\n' "$url"
+        printf 'USERNAME=%q\n' "$username"
+        printf 'SSH_USER=%q\n' "$ssh_user"
+    } | write_secret "$CONF_FILE"
+    if secret_exists apikey "$APIKEY_FILE"; then
+        # A sign-in would log the web browser out, and the API key is used instead anyway.
+        echo "OK. Config saved to $CONF_FILE. Using the existing API key (no sign-in needed)."
+        return
+    fi
+    echo "A browser window will open: sign in with your corporate account."
+    echo "Accept 'Stay signed in' so later logins are silent. Do not close the window."
+    secret_clear token "$TOKEN_FILE"
+    URL="$url"; USERNAME="$username"
+    jwt=$(sso_login --visible) \
+        || die "Login failed; config kept at $CONF_FILE, retry with: isardvdi login"
+    printf '%s' "$jwt" | secret_save token "$TOKEN_FILE"
+    echo "OK. Config saved to $CONF_FILE (no password is stored)."
+}
+
+cmd_login() {
+    # Interactive sign-in in a visible browser (use when the silent refresh stopped working).
+    load_config
+    secret_exists apikey "$APIKEY_FILE" && die "The CLI uses an API key, so no sign-in is needed (it would only log
+your web browser out). See: isardvdi apikey status. To go back to sign-ins: isardvdi apikey revoke"
+    secret_clear token "$TOKEN_FILE"
+    local jwt
+    jwt=$(sso_login --visible) || exit 1
+    printf '%s' "$jwt" | secret_save token "$TOKEN_FILE"
+    echo "Logged in."
+}
+
+cmd_list() {
+    list_desktops_json | jq -r "$JQ_CLEAN"'
+        (["NAME","STATE","IP","ID"]),
+        (.[] | [.name, .status, (.ip // "-"), .id] | map(clean))
+        | @tsv' | column -t -s$'\t'
+}
+
+cmd_status() {
+    resolve_target "$@" || die "Usage: isardvdi status <desktop> | <deployment> <student>"
+    local detail now
+    detail=$(desktop_detail_json "$TARGET_ID")
+    now=$(desktop_now)
+    # State and IP from the list (get-info reports no IP for a student's desktop).
+    jq -n --argjson d "$detail" --argjson n "${now:-null}" \
+        '$d + {status: ($n.status // $d.status), ip: ($n.ip // $d.ip)}
+         + (if $n.user_name then {student: $n.user_name, group: $n.group_name} else {} end)
+         | {name, student, group, status, ip, interfaces} | with_entries(select(.value != null))'
+}
+
+cmd_start() {
+    resolve_target "$@" || die "Usage: isardvdi start <desktop> | <deployment> <student>"
+    local id="$TARGET_ID" ip
+    api_call PUT "/api/v4/item/desktop/$id/start" >/dev/null
+    echo "Start requested for $id; waiting up to ${START_TIMEOUT} s ..."
+    # Your own desktops are reached over your VPN: wait for the IP. A student's isn't (the VPN
+    # only reaches your own desktops), and its IP depends on the student's setup: wait for
+    # Started only.
+    local rc=0
+    ip=$(wait_target "$START_TIMEOUT" "$TARGET_OWN") || rc=$?
+    case $rc in
+        0)   echo "Started: ip=$ip" ;;
+        124) die "Timed out after ${START_TIMEOUT} s. Check 'isardvdi status' or set ISARDVDI_START_TIMEOUT=300." ;;
+        *)   exit "$rc" ;;
+    esac
+}
+
+cmd_rename() {
+    # The server only edits a stopped (or failed) desktop: --restart stops a running one, renames
+    # it and starts it again. A desktop that was already stopped stays stopped.
+    local restart=0 target="" name="" id d state start ip rc
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --restart) restart=1; shift ;;
+            -*) die "Unknown flag: $1" ;;
+            *) if [[ -z "$target" ]]; then target="$1"; elif [[ -z "$name" ]]; then name="$1"
+               else die "Too many arguments"; fi; shift ;;
+        esac
+    done
+    [[ -n "$name" ]] || die "Usage: isardvdi rename <name|id> <new-name> [--restart]"
+    check_name "$name"
+    resolve_target "$target"
+    id="$TARGET_ID"
+    d=$(desktop_now)
+    [[ -n "$d" ]] || die "Desktop $id not found"
+    state=$(desktop_state "$d")
+    if [[ "$state" == Stopped || "$state" == Failed ]]; then
+        restart=0
+    else
+        [[ $restart -eq 1 ]] || die "Desktop is $state; IsardVDI only renames a stopped desktop.
+Stop it first (isardvdi stop $id), or add --restart."
+        api_call PUT "/api/v4/item/desktop/$id/stop" >/dev/null
+        echo "Stopping $id ..." >&2
+        start=$SECONDS
+        until [[ "$state" == Stopped || "$state" == Failed ]]; do
+            (( SECONDS - start < START_TIMEOUT )) \
+                || die "Timed out after $START_TIMEOUT s waiting for $id to stop; nothing was renamed."
+            sleep 2
+            d=$(poll desktop_now) || exit $?
+            state=$(desktop_state "$d")
+        done
+    fi
+    api_call PUT "/api/v4/item/desktop/$id/edit" "$(jq -nc --arg n "$name" '{name: $n}')" >/dev/null
+    echo "Renamed $id to \"$name\"."
+    if [[ $restart -eq 1 ]]; then
+        api_call PUT "/api/v4/item/desktop/$id/start" >/dev/null
+        rc=0
+        ip=$(wait_target "$START_TIMEOUT" "$TARGET_OWN") || rc=$?
+        [[ $rc -ne 124 ]] || die "Renamed, but it isn't Started after $START_TIMEOUT s. Check: isardvdi status $id"
+        [[ $rc -eq 0 ]] || exit "$rc"
+        echo "Started again: ip=$ip"
+    fi
+}
+
+cmd_stop() {
+    local force=0 pos=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --force) force=1 ;;
+            -*) die "Unknown flag: $1" ;;
+            *) pos+=("$1") ;;
+        esac
+        shift
+    done
+    resolve_target ${pos[@]+"${pos[@]}"} || die "Usage: isardvdi stop [--force] <desktop> | <deployment> <student>"
+    local id="$TARGET_ID"
+    api_call PUT "/api/v4/item/desktop/$id/stop" >/dev/null
+    echo "Stop requested for $id"
+    if [[ $force -eq 1 ]]; then
+        sleep 0.5
+        api_call PUT "/api/v4/item/desktop/$id/stop" >/dev/null || true
+        echo "Force-stop re-issued"
+    fi
+}
+
+cmd_extend() {
+    resolve_target "$@" || die "Usage: isardvdi extend <desktop> | <deployment> <student>"
+    local id="$TARGET_ID" errmsg code shutdown
+    if errmsg=$(api_call PUT "/api/v4/item/desktop/$id/extend-timeout" 2>&1 >/dev/null); then
+        shutdown=$(desktop_now | jq -r '.scheduled.shutdown // empty' 2>/dev/null) || shutdown=""
+        if [[ -n "$shutdown" ]] && shutdown=$(date -d "$shutdown" '+%Y-%m-%d %H:%M' 2>/dev/null); then
+            echo "Auto-shutdown extended: $shutdown"
+        else
+            echo "Auto-shutdown extended for $id"
+        fi
+        return
+    fi
+    code=$(api_error_code "$errmsg")
+    case "$code" in
+        desktop_not_started)            die "Can't extend: the desktop is not started." ;;
+        desktop_no_scheduled_shutdown)  die "Can't extend: this desktop has no auto-shutdown timer." ;;
+        desktop_extend_not_allowed)     die "Can't extend: extending is disabled by the administrator's policy." ;;
+        desktop_max_extensions_reached) die "Can't extend: the maximum number of extensions has been used." ;;
+        *)                              die "Couldn't extend the auto-shutdown timer. $errmsg" ;;
+    esac
+}
+
+cmd_viewer() {
+    # Writes the desktop's SPICE connection file (.vv) and prints its path. The file holds a
+    # one-time console password, so it is created mode 600 and its content is never printed.
+    [[ $# -ge 1 ]] || die "Usage: isardvdi viewer <name|id> [FILE.vv]"
+    local id out body path vv
+    resolve_target "$1"
+    id="$TARGET_ID"
+    # Not $TMPDIR//tmp: another user could plant a file or symlink at a predictable name there.
+    out="${2:-${XDG_RUNTIME_DIR:-$CONF_DIR}/isard-$id.vv}"
+    [[ ! -L "$out" ]] || die "Refusing to write $out: it is a symlink."
+    private_path "$out"
+    for path in "/api/v4/item/desktop/$id/get-viewer/file-spice" "/api/v3/desktop/$id/viewer/file-spice"; do
+        body=$(api_get "$path") || continue
+        [[ -n "${ISARDVDI_DEBUG:-}" ]] && err "$path: $(sanitize "${body:0:24}")…"
+        if [[ "$body" == "[virt-viewer]"* ]]; then
+            vv="$body"                                                # the file itself
+        else
+            vv=$(printf '%s' "$body" | jq -r '.content // empty' 2>/dev/null || true)
+        fi
+        if [[ -n "$vv" ]]; then
+            # Same filtering as console: the desktop may be a student's (no USB or smartcard).
+            printf '%s\n' "$vv" | harden_vv 0 | write_secret "$out" # atomic, mode 600
+            echo "$out"
+            return
+        fi
+    done
+    die "Could not get the SPICE file for $id (is the desktop started?)"
+}
+
+cmd_ssh() {
+    local no_start=0 bastion=0 user="" pos=() args=()
+    local usage="Usage: isardvdi ssh <desktop> | <deployment> <student> [-l USER] [--bastion] [--no-start] [-- SSH-ARGS...]"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --no-start) no_start=1; shift ;;
+            --bastion) bastion=1; shift ;;
+            -l) [[ $# -ge 2 ]] || die "-l needs a username"; user="$2"; shift 2 ;;
+            --) shift; args=("$@"); break ;;
+            -*) die "Unknown flag: $1" ;;
+            *) pos+=("$1"); shift ;;
+        esac
+    done
+    case ${#pos[@]} in
+        0) die "$usage" ;;
+        1) ;;
+        2) # Older versions passed a second word to ssh as the remote command.
+           if [[ ! "${pos[0]}" =~ $UUID_RE ]] && ! list_deployments_json \
+                | jq -e --arg q "${pos[0]}" "$JQ_MATCH"'any(.[]; .name | has_text($q))' >/dev/null; then
+               die "No deployment matches \"${pos[0]}\". To run a command on a desktop, put it after --:
+    isardvdi ssh $(printf '%q' "${pos[0]}") -- $(printf '%q' "${pos[1]}")"
+           fi ;;
+        *) die "Too many arguments. Put the remote command after --.
+$usage" ;;
+    esac
+    resolve_target "${pos[@]}"
+    ssh_desktop "$user" "$no_start" "$bastion" "${args[@]}"
+}
+
+ssh_desktop() {
+    # ssh_desktop USER NO_START BASTION [SSH-ARGS...]. ssh into TARGET_ID: over the VPN, or through
+    # the bastion. Never returns. SSH_PRE goes before the destination, SSH_NOTE is printed first.
+    local user="$1" no_start="$2" bastion="$3"; shift 3
+    local args=("$@")
+    # The VPN only reaches your own desktops: a student's is reached through the bastion.
+    if [[ $bastion -eq 1 || $TARGET_OWN -eq 0 ]]; then
+        ssh_bastion "$user" "$no_start" "${args[@]}"
+    fi
+
+    local id="$TARGET_ID" ip rc=0
+    ip=$(ensure_started "$no_start" 1) || rc=$?
+    [[ $rc -ne 124 ]] || die "Timed out after ${START_TIMEOUT} s waiting for $id to be Started with an IP"
+    [[ $rc -eq 0 ]] || exit "$rc"
+
+    # The IP comes from the server: check it before it reaches a shell or ssh.
+    valid_ipv4 "$ip" || die "The server returned an invalid IP address: $(sanitize "$ip")"
+    # shellcheck disable=SC2016  # $1 expands in the child shell, as an argument, not as code
+    if ! timeout --foreground 2 bash -c '</dev/tcp/$1/22' _ "$ip" 2>/dev/null; then
+        vpn_state
+        if [[ -n "$VPN_DEV" && "$VPN_BY" == wg-quick ]]; then
+            die "Cannot reach $ip:22 — '$VPN_DEV' interface is up locally, but the tunnel looks stale.
+IsardVDI invalidates the WireGuard peer when the web session expires. Refresh it:
+    isardvdi vpn reload"
+        elif [[ -n "$VPN_DEV" ]]; then
+            # New keys would stop this tunnel's own copy: fetch the current ones, then update it.
+            die "Cannot reach $ip:22 — '$VPN_DEV' is up locally, but the tunnel looks stale. Get the
+current config (isardvdi vpn config), then update that tunnel's own copy of it."
+        else
+            die "Cannot reach $ip:22 — the IsardVDI WireGuard VPN is not up.
+Run: isardvdi vpn up"
+        fi
+    fi
+
+    local ssh_user="${user:-${SSH_USER:-isard}}"
+    echo "Connecting to $ssh_user@$ip ..." >&2
+    [[ -z "$SSH_NOTE" ]] || err "$SSH_NOTE"
+    # DISPLAY="" forces ssh to prompt at the terminal instead of via a GUI
+    # askpass helper, which on some desktops never surfaces and makes ssh look hung.
+    # HostKeyAlias pins the host key to the desktop, not to its VPN IP, which IsardVDI reuses
+    # between desktops: a changed key then really means a different machine.
+    # ForwardAgent/ForwardX11=no override a "Host *" in ~/.ssh/config (-A or -X still can).
+    DISPLAY="" exec ssh -o HostKeyAlias="isardvdi-$id" -o ForwardAgent=no -o ForwardX11=no \
+        "${SSH_PRE[@]}" "$ssh_user@$ip" "${args[@]}"
+}
+
+# ---- Tunnel: a port of a desktop on this computer's localhost ---------------------------------
+cmd_tunnel() {
+    local no_start=0 bastion=0 user="" pos=() specs=() fwd=() notes=() word
+    local usage="Usage: isardvdi tunnel <desktop> | <deployment> <student> PORT-SPEC... [-l USER] [--bastion] [--no-start]
+  PORT-SPEC: PORT (the same port here and there), LOCAL:PORT, or LOCAL:HOST:PORT (HOST as the
+  desktop sees it, e.g. a container's IP). Example: isardvdi tunnel athena 15432:5432"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --no-start) no_start=1; shift ;;
+            --bastion) bastion=1; shift ;;
+            -l) [[ $# -ge 2 ]] || die "-l needs a username"; user="$2"; shift 2 ;;
+            -h|--help) echo "$usage"; return 0 ;;
+            -*) die "Unknown flag: $1
+$usage" ;;
+            *) pos+=("$1"); shift ;;
+        esac
+    done
+    # The first word is always the desktop; after it, a word starting with a digit is a port.
+    local target=()
+    for word in "${pos[@]}"; do
+        if [[ ${#target[@]} -gt 0 && "$word" =~ ^[0-9] ]]; then specs+=("$word"); else target+=("$word"); fi
+    done
+    [[ ${#target[@]} -ge 1 && ${#target[@]} -le 2 && ${#specs[@]} -ge 1 ]] || die "$usage"
+
+    local spec lport host rport parts seen=" "
+    for spec in "${specs[@]}"; do
+        IFS=: read -r -a parts <<< "$spec"
+        case ${#parts[@]} in
+            1) lport=${parts[0]} host=localhost rport=${parts[0]} ;;
+            2) lport=${parts[0]} host=localhost rport=${parts[1]} ;;
+            3) lport=${parts[0]} host=${parts[1]} rport=${parts[2]} ;;
+            *) die "Invalid port spec \"$(sanitize "$spec")\".
+$usage" ;;
+        esac
+        [[ "$spec" != *: ]] && valid_port "$lport" && valid_port "$rport" \
+            || die "Invalid port spec \"$(sanitize "$spec")\": ports are 1-65535."
+        [[ "$host" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] \
+            || die "Invalid host \"$(sanitize "$host")\" in \"$(sanitize "$spec")\"."
+        lport=$((10#$lport)) rport=$((10#$rport))
+        [[ "$seen" != *" $lport "* ]] || die "Local port $lport is given twice."
+        seen+="$lport "
+        # Fail now, with a clear reason, rather than after connecting (ssh would only say
+        # "Address already in use").
+        # shellcheck disable=SC2016  # $1 expands in the child shell
+        if timeout --foreground 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/$1' _ "$lport" 2>/dev/null; then
+            die "Local port $lport is already in use (another tunnel? see: ss -ltnp 'sport = :$lport').
+Pick a free one: isardvdi tunnel ... $((lport < 65535 ? lport + 1 : lport - 1)):$host:$rport"
+        fi
+        # 127.0.0.1 only: other computers on your network can't use the tunnel.
+        fwd+=(-L "127.0.0.1:$lport:$host:$rport")
+        notes+=("  localhost:$lport -> $host:$rport on the desktop")
+    done
+
+    resolve_target "${target[@]}"
+    SSH_PRE=(-N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 "${fwd[@]}")
+    SSH_NOTE="Tunnel open once ssh has logged in; it stays open until you press Ctrl+C:
+$(printf '%s\n' "${notes[@]}")"
+    ssh_desktop "$user" "$no_start" "$bastion"
+}
+
+_vpn_fetch() {
+    # _vpn_fetch [reset]. Fetch the VPN config and write it to $VPN_FILE.
+    # With "reset" the server rotates the WireGuard peer key first (PUT reset-vpn).
+    local content mtu
+    if [[ "${1:-}" == "reset" ]]; then
+        api_call PUT "/api/v4/item/user/reset-vpn" >/dev/null
+    fi
+    content=$(api_get "/api/v4/item/user/get-vpn")
+    [[ "$content" == *"[Interface]"* ]] || die "Unexpected VPN config from server"
+    check_vpn_conf "$content"
+    vpn_routes_confirmed "$content"
+    mtu=$(vpn_mtu)
+    if [[ -n "$mtu" ]]; then
+        content=$(printf '%s\n' "$content" | set_vpn_mtu "$mtu")
+        err "Using MTU $mtu in the VPN config (ISARDVDI_VPN_MTU; 0 keeps the server's value)."
+    fi
+    printf '%s\n' "$content" | write_secret "$VPN_FILE"
+}
+
+vpn_mtu() {
+    # Stdout: the MTU to write into the VPN config, or nothing to keep the server's (1420).
+    # WSL2's NAT drops tunnel packets that size allows: pings pass, but SSH hangs at the key
+    # exchange. 1280 is the smallest MTU WireGuard accepts and gets through.
+    local mtu="${ISARDVDI_VPN_MTU:-}"
+    if [[ -z "$mtu" ]] && grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; then
+        mtu=1280
+    fi
+    [[ -z "$mtu" || "$mtu" == 0 ]] && return 0
+    [[ "$mtu" =~ ^[0-9]{4}$ ]] && (( 10#$mtu >= 1280 && 10#$mtu <= 1500 )) \
+        || die "ISARDVDI_VPN_MTU must be 1280-1500, or 0 for the server's value"
+    printf '%d' "$((10#$mtu))"
+}
+
+set_vpn_mtu() {
+    # stdin → stdout: the config with "MTU = $1" in [Interface], replacing the server's line.
+    awk -v mtu="$1" '
+        /^[[:space:]]*\[/ {
+            if (iface && !done) { print "MTU = " mtu; done = 1 }
+            iface = /^[[:space:]]*\[Interface\]/
+        }
+        iface && /^[[:space:]]*MTU[[:space:]]*=/ { if (!done) { print "MTU = " mtu; done = 1 }; next }
+        { print }
+        END { if (iface && !done) print "MTU = " mtu }'
+}
+
+cidr_int() {
+    # cidr_int A.B.C.D[/P] DEFAULT-P. Stdout: "IP-as-integer PREFIX", or fails if it isn't a
+    # canonical IPv4 address (octets 0-255, no leading zeros) with a prefix of 0-32.
+    [[ "$1" =~ ^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})(/([0-9]|[12][0-9]|3[0-2]))?$ ]] || return 1
+    local o1=${BASH_REMATCH[1]} o2=${BASH_REMATCH[2]} o3=${BASH_REMATCH[3]} o4=${BASH_REMATCH[4]}
+    (( o1 <= 255 && o2 <= 255 && o3 <= 255 && o4 <= 255 )) || return 1
+    echo "$(( (o1 << 24) | (o2 << 16) | (o3 << 8) | o4 )) ${BASH_REMATCH[6]:-$2}"
+}
+
+cidr_overlap() {
+    # cidr_overlap "IP P" "IP P": do the two networks share an address?
+    local a p b q m mask
+    read -r a p <<< "$1"; read -r b q <<< "$2"
+    m=$(( p < q ? p : q ))
+    mask=$(( m == 0 ? 0 : (0xFFFFFFFF << (32 - m)) & 0xFFFFFFFF ))
+    (( (a & mask) == (b & mask) ))
+}
+
+vpn_conf_addr() {
+    # The tunnel address in the saved config (validated when written), or nothing.
+    sed -n 's/^[[:space:]]*Address[[:space:]]*=[[:space:]]*\([0-9.]*\).*/\1/p' "$VPN_FILE" 2>/dev/null | head -n 1
+}
+
+tunnel_ifaces() {
+    # The IsardVDI tunnel's interfaces, one per line: wg-quick names it after the config file, but
+    # another tool (NetworkManager) may bring the same config up under another name. That one is
+    # the WireGuard interface holding the address of our saved config.
+    vpn_iface
+    local addr dev
+    addr=$(vpn_conf_addr)
+    valid_ipv4 "$addr" || return 0
+    ip -4 -o addr show 2>/dev/null | awk -v a="$addr" '{split($4, x, "/"); if (x[1] == a) print $2}' \
+        | while read -r dev; do
+            ip -d link show dev "$dev" 2>/dev/null | grep -qw wireguard && printf '%s\n' "$dev"
+        done
+    return 0
+}
+
+local_networks() {
+    # What a VPN route must never cover: the networks this computer is directly on (LAN, Docker,
+    # ...), other than the IsardVDI tunnel, plus its default gateway and DNS servers, which can be
+    # private addresses reached through the router (a school's 10.x DNS server).
+    ip -4 -o route show scope link 2>/dev/null \
+        | awk -v devs="$(tunnel_ifaces | tr '\n' ' ')" \
+            'BEGIN {n = split(devs, d, " "); for (i = 1; i <= n; i++) skip[d[i]] = 1}
+             $2 == "dev" && !($3 in skip) {print $1}'
+    ip -4 route show default 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "via") print $(i+1)}'
+    awk '$1 == "nameserver" {print $2}' /etc/resolv.conf 2>/dev/null
+    if command -v resolvectl >/dev/null 2>&1; then   # systemd-resolved: the real upstream servers
+        timeout --foreground 5 resolvectl dns 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+(\.[0-9]+){3}$'
+    fi
+    return 0
+}
+
+vpn_nets_ok() {
+    # vpn_nets_ok "NET, NET..." DEFAULT-PREFIX. Each must be a private IPv4 network (10/8,
+    # 172.16/12, 192.168/16) of /16 or smaller that doesn't overlap a network this computer is on.
+    # Anything else would let the server take traffic that isn't meant for IsardVDI: a disguised
+    # default route (0.0.0.0/1 + 128.0.0.0/1), the home router or the LAN's DNS server (a /32).
+    local net n a p lan net_list
+    IFS=',' read -ra net_list <<< "$1"
+    [[ ${#net_list[@]} -gt 0 ]] || return 1
+    for net in "${net_list[@]}"; do
+        net="${net//[[:space:]]/}"
+        n=$(cidr_int "$net" "$2") || return 1
+        read -r a p <<< "$n"
+        (( p >= 16 )) || return 1
+        cidr_overlap "$n" "$((10 << 24)) 8" || cidr_overlap "$n" "$((172 << 24 | 16 << 16)) 12" \
+            || cidr_overlap "$n" "$((192 << 24 | 168 << 16)) 16" || return 1
+        while read -r lan; do
+            [[ -n "$lan" ]] || continue
+            lan=$(cidr_int "$lan" 32) || continue
+            if cidr_overlap "$n" "$lan"; then return 1; fi
+        done < <(local_networks)
+    done
+}
+
+check_vpn_conf() {
+    # The file is run by 'sudo wg-quick', which executes PreUp/PostUp/PreDown/PostDown as root
+    # shell commands. Accept only the settings IsardVDI puts in a user's config (it never sends
+    # hooks to users), so the server can't run commands on this machine or take its traffic.
+    local line key bad=""
+    while IFS= read -r line; do
+        line="${line%%#*}"
+        [[ "$line" =~ ^[[:space:]]*$ || "$line" =~ ^[[:space:]]*\[(Interface|Peer)\][[:space:]]*$ ]] && continue
+        if [[ "$line" =~ ^[[:space:]]*([A-Za-z]+)[[:space:]]*= ]]; then
+            key="${BASH_REMATCH[1]}"
+        else
+            key="?"
+        fi
+        case "$key" in
+            PrivateKey|MTU|PublicKey|PresharedKey|Endpoint|PersistentKeepalive) ;;
+            Address) vpn_nets_ok "${line#*=}" 32 || bad+=" Address(see-below)" ;;
+            AllowedIPs) vpn_nets_ok "${line#*=}" 32 || bad+=" AllowedIPs(see-below)" ;;
+            *) bad+=" $(sanitize "$key")" ;;
+        esac
+    done <<< "$1"
+    [[ -z "$bad" ]] || die "Refusing the VPN config from the server: unexpected setting(s):$bad
+(wg-quick would apply them as root). Networks must be private IPv4 networks of /16 or smaller
+that don't overlap the networks this computer is on. Nothing was written."
+}
+
+vpn_routes_confirmed() {
+    # The server's routes are remembered the first time (silently for one 10.x.0.0/16 network, as
+    # IsardVDI's is); anything else, or a change, needs the user's yes, so a server that turns hostile later can't
+    # quietly take other private networks.
+    local routes known answer
+    # Every AllowedIPs line of every [Peer] counts: split into one network per line first.
+    routes=$(printf '%s\n' "$1" | sed -n 's/#.*//; s/^[[:space:]]*AllowedIPs[[:space:]]*=//p' \
+        | tr ',' '\n' | tr -d ' \t\r' | grep . | sort -u | paste -sd, -)
+    known=$(cat "$VPN_ROUTES_FILE" 2>/dev/null || true)
+    [[ "$routes" == "$known" ]] && return 0
+    # Silent only for the usual IsardVDI case: one single 10.x.0.0/16 network.
+    if [[ -z "$known" && "$routes" =~ ^10\.[0-9]{1,3}\.0\.0/16$ ]]; then
+        printf '%s\n' "$routes" | write_secret "$VPN_ROUTES_FILE"
+        return 0
+    fi
+    [[ -t 0 ]] || die "The VPN routes from the server changed (${known:-none} -> $routes). Run this in a terminal to confirm."
+    err "The server's VPN routes ${known:+changed from $known }to: $routes"
+    err "Traffic to these networks will go through IsardVDI."
+    read -rp "Accept them? [y/N] " answer
+    [[ "$answer" =~ ^[YySs] ]] || die "VPN config not written."
+    printf '%s\n' "$routes" | write_secret "$VPN_ROUTES_FILE"
+}
+
+need_wg_quick() {
+    command -v wg-quick >/dev/null 2>&1 || die "wg-quick not found. Install with: sudo apt install wireguard"
+}
+
+vpn_up_iface() {
+    # Stdout: the tunnel's interface that is up now (wg-quick's, or another tool's); fails if none.
+    local dev
+    while read -r dev; do
+        if [[ -n "$dev" ]] && ip link show "$dev" >/dev/null 2>&1; then printf '%s' "$dev"; return 0; fi
+    done < <(tunnel_ifaces)
+    return 1
+}
+
+vpn_nm_uuid() {
+    # vpn_nm_uuid [DEV]. Stdout: the NetworkManager connection (uuid) of the tunnel: the one active
+    # on DEV, or without DEV a WireGuard connection with the saved config's address. Fails if none.
+    command -v nmcli >/dev/null 2>&1 || return 1
+    local u t addr
+    if [[ $# -gt 0 ]]; then
+        u=$(nmcli -g GENERAL.CON-UUID device show "$1" 2>/dev/null) || return 1
+        [[ "$u" =~ $UUID_RE ]] || return 1
+        printf '%s' "$u"; return 0
+    fi
+    addr=$(vpn_conf_addr)
+    valid_ipv4 "$addr" || return 1
+    while IFS=: read -r u t; do
+        [[ "$t" == wireguard && "$u" =~ $UUID_RE ]] || continue
+        if nmcli -g ipv4.addresses connection show uuid "$u" 2>/dev/null | tr ',' '\n' | tr -d ' ' \
+            | grep -qE "^${addr//./\\.}(/[0-9]+)?$"; then
+            printf '%s' "$u"; return 0
+        fi
+    done < <(nmcli -g UUID,TYPE connection show 2>/dev/null)
+    return 1
+}
+
+vpn_nm_name() { sanitize "$(nmcli -g connection.id connection show uuid "$1" 2>/dev/null | head -n 1)"; }
+
+vpn_state() {
+    # Sets VPN_DEV (the tunnel's interface when up, else empty), VPN_NM (the NetworkManager
+    # connection's uuid, up or down, else empty) and VPN_BY: who runs the tunnel, or would bring
+    # it up: wg-quick, networkmanager, or other (up, but by a tool this can't drive).
+    VPN_DEV="" VPN_NM="" VPN_BY=wg-quick
+    VPN_DEV=$(vpn_up_iface) || VPN_DEV=""
+    [[ -z "$VPN_DEV" || "$VPN_DEV" != "$(vpn_iface)" ]] || return 0
+    if [[ -n "$VPN_DEV" ]]; then
+        VPN_NM=$(vpn_nm_uuid "$VPN_DEV") && VPN_BY=networkmanager || { VPN_NM=""; VPN_BY=other; }
+    elif VPN_NM=$(vpn_nm_uuid); then
+        VPN_BY=networkmanager
+    else
+        VPN_NM=""
+    fi
+    return 0
+}
+
+vpn_root() {
+    # vpn_root up|down: wg-quick on the saved config, as root. wg-quick runs the config's hooks as
+    # root, so the file is checked again first: something may have changed it since it was written.
+    # Root comes from sudo in a terminal, else sudo without a password, else the desktop's own
+    # password prompt (pkexec), which is how the tray asks.
+    local conf wg rc=0
+    [[ -f "$VPN_FILE" ]] || die "No VPN config yet. Run: isardvdi vpn config"
+    conf=$(cat "$VPN_FILE")
+    check_vpn_conf "$conf"
+    vpn_routes_confirmed "$conf"
+    wg=$(command -v wg-quick) || need_wg_quick
+    if [[ -t 0 ]]; then
+        err "Bringing the VPN $1 (sudo may ask for your password) ..."
+        sudo "$wg" "$1" "$VPN_FILE" || rc=$?
+    elif sudo -n true 2>/dev/null; then
+        sudo -n "$wg" "$1" "$VPN_FILE" || rc=$?
+    elif [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] && command -v pkexec >/dev/null 2>&1; then
+        pkexec "$wg" "$1" "$VPN_FILE" || rc=$?
+        # pkexec: 126 = the password prompt was dismissed, 127 = not authorized / no prompt.
+        [[ $rc -ne 126 && $rc -ne 127 ]] || die "Bringing the VPN $1 needs your password, and none was given (or there is no
+password prompt here): nothing was changed. Or run 'isardvdi vpn $1' in a terminal."
+    else
+        die "Bringing the VPN $1 needs root: run 'isardvdi vpn $1' in a terminal."
+    fi
+    [[ $rc -eq 0 ]] || die "wg-quick $1 failed (exit $rc)."
+}
+
+vpn_up() {
+    [[ $# -eq 0 ]] || die "Usage: isardvdi vpn up"
+    vpn_state
+    if [[ -n "$VPN_DEV" ]]; then echo "The VPN is already up ($VPN_DEV)."; return 0; fi
+    if [[ "$VPN_BY" == networkmanager ]]; then
+        # NetworkManager's connection uses its own copy of the config; the user may bring it up.
+        nmcli connection up uuid "$VPN_NM" >/dev/null \
+            || die "NetworkManager couldn't bring up its connection \"$(vpn_nm_name "$VPN_NM")\"."
+        echo "The VPN is up (NetworkManager connection \"$(vpn_nm_name "$VPN_NM")\")."
+        return 0
+    fi
+    need_wg_quick
+    [[ -f "$VPN_FILE" ]] || { _vpn_fetch; echo "Wrote $VPN_FILE"; }
+    vpn_root up
+    echo "The VPN is up ($(vpn_iface))."
+}
+
+vpn_down() {
+    [[ $# -eq 0 ]] || die "Usage: isardvdi vpn down"
+    vpn_state
+    if [[ -z "$VPN_DEV" ]]; then echo "The VPN is already down."; return 0; fi
+    case "$VPN_BY" in
+        networkmanager)
+            nmcli connection down uuid "$VPN_NM" >/dev/null \
+                || die "NetworkManager couldn't bring down its connection \"$(vpn_nm_name "$VPN_NM")\"."
+            echo "The VPN is down (NetworkManager connection \"$(vpn_nm_name "$VPN_NM")\")." ;;
+        wg-quick)
+            vpn_root down
+            echo "The VPN is down." ;;
+        *)  die "The tunnel ($VPN_DEV) was brought up by another tool: bring it down there." ;;
+    esac
+}
+
+vpn_status() {
+    local json=0
+    case "${1:-}" in --json) json=1 ;; "") ;; *) die "Usage: isardvdi vpn status [--json]" ;; esac
+    vpn_state
+    local name=""
+    [[ -z "$VPN_NM" ]] || name=$(vpn_nm_name "$VPN_NM")
+    if [[ $json -eq 1 ]]; then
+        jq -n --arg file "$VPN_FILE" --argjson configured "$([[ -f "$VPN_FILE" ]] && echo true || echo false)" \
+            --arg dev "$VPN_DEV" --arg by "$VPN_BY" --arg name "$name" \
+            '{configured: $configured, file: $file, up: ($dev != ""), interface: $dev, by: $by, connection: $name}'
+        return 0
+    fi
+    if [[ -n "$VPN_DEV" ]]; then
+        echo "VPN: up ($VPN_DEV${name:+, NetworkManager connection \"$name\"})"
+    else
+        echo "VPN: down${name:+ (NetworkManager connection \"$name\")}"
+    fi
+    if [[ -f "$VPN_FILE" ]]; then echo "Config: $VPN_FILE"; else echo "No config yet. Run: isardvdi vpn config"; fi
+}
+
+cmd_vpn_config() {
+    # --apply: also restart a wg-quick tunnel that is up, when the config changed.
+    local apply=0 before
+    case "${1:-}" in --apply) apply=1 ;; "") ;; *) die "Usage: isardvdi vpn config [--apply]" ;; esac
+    before=$(cat "$VPN_FILE" 2>/dev/null || true)
+    _vpn_fetch
+    vpn_state
+    if [[ "$(cat "$VPN_FILE")" == "$before" ]]; then
+        echo "The VPN config is up to date: $VPN_FILE"
+        [[ -n "$VPN_DEV" ]] || echo "To bring the tunnel up: isardvdi vpn up"
+        return 0
+    fi
+    echo "Wrote $VPN_FILE"
+    if [[ -z "$VPN_DEV" ]]; then
+        [[ "$VPN_BY" != networkmanager ]] || echo "NetworkManager's connection \"$(vpn_nm_name "$VPN_NM")\" keeps its own copy of the config."
+        echo "To bring the tunnel up: isardvdi vpn up"
+    elif [[ "$VPN_BY" == wg-quick && $apply -eq 1 ]]; then
+        vpn_root down
+        vpn_root up
+        echo "Restarted the tunnel with it."
+    elif [[ "$VPN_BY" == wg-quick ]]; then
+        echo "The tunnel is still up with the old one. Restart it: isardvdi vpn down && isardvdi vpn up"
+    else
+        echo "The tunnel ($VPN_DEV) is another tool's, with its own copy of the config: update it there."
+        [[ "$VPN_BY" != networkmanager ]] || echo "    nmcli connection delete uuid $VPN_NM && nmcli connection import type wireguard file $VPN_FILE"
+    fi
+}
+
+cmd_vpn_reload() {
+    # Rotate the VPN keys server-side, re-fetch the config and bounce the tunnel.
+    need_wg_quick
+    vpn_state
+    # New keys stop a tunnel that keeps its own copy of the config.
+    [[ "$VPN_BY" == wg-quick ]] || die "The tunnel is NetworkManager's or another tool's, with its own copy of the
+config: new keys would stop it. Use 'isardvdi vpn config' (same keys), or bring that tunnel
+down and delete it first."
+    _vpn_fetch reset
+    echo "Refreshed $VPN_FILE"
+    [[ -z "$VPN_DEV" ]] || vpn_root down
+    vpn_root up
+    echo "OK. Tunnel '$(vpn_iface)' is up with fresh keys."
+}
+
+cmd_vpn() {
+    local sub="${1:-config}"
+    [[ $# -gt 0 ]] && shift
+    case "$sub" in
+        status)          vpn_status "$@" ;;
+        up)              vpn_up "$@" ;;
+        down)            vpn_down "$@" ;;
+        config)          cmd_vpn_config "$@" ;;
+        reload|restart)  cmd_vpn_reload "$@" ;;
+        *) die "Usage: isardvdi vpn status|up|down|config|reload" ;;
+    esac
+}
+
+cmd_deployments() {
+    list_deployments_json | jq -r "$JQ_CLEAN"'
+        (["NAME","USERS","DESKTOPS","STARTED","ROLE","ID"]),
+        (.[] | [.name, .total_users, .total_desktops, .started_desktops,
+                (if .co_owner then "co-owner" else "owner" end), .id] | map(clean))
+        | @tsv' | column -t -s$'\t'
+}
+
+cmd_students() {
+    [[ $# -ge 1 ]] || die "Usage: isardvdi students <deployment>"
+    local dep
+    dep=$(find_deployment "$1")
+    deployment_desktops_json "$dep" | jq -r "$JQ_CLEAN"'
+        (["STUDENT","GROUP","STATE","IP","DESKTOP ID"]),
+        (sort_by(.user_name // "" | tostring | ascii_downcase) | .[]
+         | [.user_name, .group_name, .status, (.ip // "-"), .id] | map(clean))
+        | @tsv' | column -t -s$'\t'
+}
+
+# ---- Whole deployments: start, stop or extend every desktop (or a group's) at once ----------
+
+# Every deployment whose id is one of the queries or whose name contains one (case-insensitive),
+# as a JSON array. A query that matches nothing is an error. Several matches are fine: the
+# caller lists them before acting.
+deployments_matching() {
+    local all q deps
+    all=$(list_deployments_json) || exit 1
+    for q in "$@"; do
+        jq -e --arg q "$q" --arg re "$UUID_RE" "$JQ_MATCH"'any(.[]; .id == $q
+            or (($q | test($re) | not) and (.name | has_text($q))))' \
+            >/dev/null <<< "$all" || die "No deployment matches \"$q\". See: isardvdi deployments"
+    done
+    # A query that is an id (as the schedules store) picks that deployment only, never one whose
+    # name happens to contain it.
+    deps=$(jq -c --arg re "$UUID_RE" --args "$JQ_MATCH"'[.[] | . as $d | select(any($ARGS.positional[]; . as $q
+            | $d.id == $q or (($q | test($re) | not) and ($d.name | has_text($q)))))]' \
+            "$@" <<< "$all")
+    # Ids go into URLs.
+    jq -e --arg re "$UUID_RE" 'all(.[]; .id | tostring | test($re))' >/dev/null <<< "$deps" \
+        || die "The server returned an invalid deployment id."
+    printf '%s' "$deps"
+}
+
+cmd_deployment() {
+    local sub="${1:-}"
+    [[ $# -gt 0 ]] && shift
+    case "$sub" in
+        start|stop|extend) deployment_bulk "$sub" "$@" ;;
+        list|"")           cmd_deployments ;;
+        *) die "Usage: isardvdi deployment start|stop|extend <deployment>... [--group NAME]... [-y]
+       (stop also takes --force; start and stop take --wait)" ;;
+    esac
+}
+
+deployment_bulk() {
+    local action="$1"; shift
+    local yes=0 force=0 wait=0 summary=0 queries=() groups=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -y|--yes) yes=1; shift ;;
+            --force)  [[ "$action" == stop ]] || die "--force only applies to stop"; force=1; shift ;;
+            --wait)   [[ "$action" != extend ]] || die "--wait only applies to start and stop"; wait=1; shift ;;
+            --group)  [[ $# -ge 2 ]] || die "--group needs a name"; groups+=("$2"); shift 2 ;;
+            # Internal (schedule run): end with "SUMMARY ok=N failed=M", whatever the wording above.
+            --summary) summary=1; shift ;;
+            -*) die "Unknown flag: $1" ;;
+            *) queries+=("$1"); shift ;;
+        esac
+    done
+    (( ${#queries[@]} )) || die "Usage: isardvdi deployment $action <deployment>... [--group NAME]... [-y]"
+
+    local deps n i dep name desktops selected todo plan="" total=0 g
+    deps=$(deployments_matching "${queries[@]}") || exit 1
+    n=$(jq length <<< "$deps")
+    # Per deployment: its desktops in the chosen groups, and the ones the action applies to.
+    local -a dep_ids dep_names dep_todo dep_desk
+    for (( i = 0; i < n; i++ )); do
+        dep=$(jq -r --argjson i "$i" '.[$i].id' <<< "$deps")
+        name=$(jq -r --argjson i "$i" "$JQ_CLEAN"' .[$i].name | clean' <<< "$deps")
+        desktops=$(deployment_desktops_json "$dep") || exit 1
+        selected=$(jq -c --args "$JQ_MATCH"'[.[] | . as $d | select(($ARGS.positional | length) == 0
+            or any($ARGS.positional[]; . as $q | $d.group_name | has_text($q)))]' \
+            ${groups[@]+"${groups[@]}"} <<< "$desktops")
+        todo=$(jq -c --arg a "$action" '[.[] | select(.status as $s
+            | if $a == "start" then ($s == "Stopped" or $s == "Failed")
+              elif $a == "stop" then ($s != "Stopped" and $s != "Failed")
+              else $s == "Started" end)]' <<< "$selected")
+        dep_ids+=("$dep") dep_names+=("$name") dep_todo+=("$todo") dep_desk+=("$desktops")
+        total=$(( total + $(jq length <<< "$todo") ))
+        plan+=$(printf '  %-32s %3s of %3s desktops' "$name" "$(jq length <<< "$todo")" "$(jq length <<< "$selected")")
+        if (( ${#groups[@]} )); then
+            plan+="   groups: $(jq -r "$JQ_CLEAN"' [.[].group_name // "?" | clean] | unique | join(", ")' <<< "$selected")"
+        fi
+        plan+=$'\n'
+    done
+    if (( ${#groups[@]} )); then
+        # A --group that picks nothing is most likely a typo: say which groups exist.
+        for g in "${groups[@]}"; do
+            local hit=0
+            for (( i = 0; i < n; i++ )); do
+                jq -e --arg q "$g" "$JQ_MATCH"'any(.[]; .group_name | has_text($q))' \
+                    >/dev/null <<< "${dep_desk[$i]}" && { hit=1; break; }
+            done
+            [[ $hit -eq 1 ]] || die "No desktop of these deployments is in a group matching \"$g\". Groups: $(
+                printf '%s\n' "${dep_desk[@]}" \
+                | jq -rs "$JQ_CLEAN"' [.[][] | .group_name // empty | clean] | unique | join(", ")')"
+        done
+    fi
+
+    local verb
+    case "$action" in start) verb="Start" ;; stop) verb="Stop" ;; extend) verb="Extend the auto-shutdown of" ;; esac
+    if (( total == 0 )); then
+        printf 'Nothing to do: no desktop to %s in:\n%s' "$action" "$plan"
+        [[ $summary -eq 0 ]] || echo "SUMMARY ok=0 failed=0"
+        return 0
+    fi
+    printf '%s %d desktop(s):\n%s' "$verb" "$total" "$plan" >&2
+    if [[ "$action" != extend && $yes -eq 0 ]]; then
+        confirm "Go ahead?" || die "Cancelled."
+    fi
+
+    local ok=0 failed=0 id who errmsg code acted='[]'   # acted: the desktops whose request went through
+    for (( i = 0; i < n; i++ )); do
+        dep="${dep_ids[$i]}"
+        todo="${dep_todo[$i]}"
+        [[ $(jq length <<< "$todo") -gt 0 ]] || continue
+        # The whole deployment in one request when no group narrows it down.
+        if [[ "$action" != extend ]] && (( ${#groups[@]} == 0 )); then
+            local body=""
+            [[ "$action" == stop ]] && body=$(jq -nc --argjson f "$([[ $force -eq 1 ]] && echo true || echo false)" '{force: $f}')
+            if errmsg=$(api_call PUT "/api/v4/item/deployment/$dep/$action" "$body" 2>&1 >/dev/null); then
+                ok=$(( ok + $(jq length <<< "$todo") ))
+                acted=$(jq -c --argjson t "$todo" '. + $t' <<< "$acted")
+            else
+                failed=$(( failed + $(jq length <<< "$todo") ))
+                err "${dep_names[$i]}: $errmsg"
+            fi
+            continue
+        fi
+        local path
+        case "$action" in start) path=start ;; stop) path=stop ;; extend) path=extend-timeout ;; esac
+        while IFS=$'\t' read -r id who; do
+            [[ "$id" =~ $UUID_RE ]] || { failed=$((failed + 1)); err "Skipped an invalid desktop id: $(sanitize "$id")"; continue; }
+            if errmsg=$(api_call PUT "/api/v4/item/desktop/$id/$path" 2>&1 >/dev/null); then
+                ok=$((ok + 1))
+                acted=$(jq -c --arg id "$id" --argjson t "$todo" '. + [$t[] | select(.id == $id)]' <<< "$acted")
+                if [[ $force -eq 1 ]]; then   # as 'stop --force': repeat the stop
+                    sleep 0.5
+                    api_call PUT "/api/v4/item/desktop/$id/stop" >/dev/null 2>&1 || true
+                fi
+            else
+                failed=$((failed + 1))
+                code=$(api_error_code "$errmsg")
+                err "  $who: ${code:-$errmsg}"
+            fi
+        done < <(jq -r "$JQ_CLEAN"' .[] | [.id, (.user_name // .name // "?")] | map(clean) | @tsv' <<< "$todo")
+    done
+    local tail="."
+    [[ $failed -eq 0 ]] || tail=", $failed failed."
+    case "$action" in
+        start)  echo "Start requested for $ok desktop(s)$tail" ;;
+        stop)   echo "Stop requested for $ok desktop(s)$tail" ;;
+        extend) echo "Auto-shutdown extended for $ok desktop(s)$tail" ;;
+    esac
+    [[ $summary -eq 0 ]] || echo "SUMMARY ok=$ok failed=$failed"
+    [[ $failed -eq 0 ]] || [[ $ok -gt 0 ]] || exit 1
+
+    if [[ $wait -eq 1 && $ok -gt 0 ]]; then
+        deployment_wait "$action" "$acted" "${dep_ids[@]}"
+    elif [[ "$action" != extend ]]; then
+        echo "Follow it with: isardvdi students <deployment>"
+    fi
+}
+
+deployment_wait() {
+    # deployment_wait start|stop ACTED-JSON DEP... Waits until each desktop acted on is Started
+    # (start) or Stopped (stop). Failed ends the wait for a desktop too, unless it was already
+    # Failed before (a start of a Failed desktop goes through Starting first).
+    local action="$1" acted="$2"; shift 2
+    local deps=("$@") init want start=$SECONDS shown=-10 states pending
+    init=$(jq -c 'map({key: .id, value: .status}) | from_entries' <<< "$acted")
+    [[ "$action" == start ]] && want=Started || want=Stopped
+    while :; do
+        states=$(for d in "${deps[@]}"; do poll deployment_desktops_json "$d" || exit $?; done \
+            | jq -sc --argjson init "$init" '[.[][] | select(.id as $i | $init | has($i))]')
+        # Counted from the ids: a deployment whose list didn't come back counts as pending.
+        pending=$(jq --arg w "$want" --argjson init "$init" \
+            '($init | length) - ([.[] | select(.status == $w
+                or (.status == "Failed" and $init[.id] != "Failed"))] | length)' <<< "$states")
+        if [[ "$pending" == 0 ]]; then
+            echo "All $want. Failed: $(jq '[.[] | select(.status == "Failed")] | length' <<< "$states")."
+            return 0
+        fi
+        (( SECONDS - start < START_TIMEOUT )) || die "Timed out after ${START_TIMEOUT} s: $pending desktop(s) not $want yet.
+Check with: isardvdi students <deployment> (or set ISARDVDI_START_TIMEOUT)"
+        if (( SECONDS - start - shown >= 10 )); then
+            shown=$((SECONDS - start))
+            printf '  [%3ds/%ds] %s desktop(s) not %s yet\n' "$shown" "$START_TIMEOUT" "$pending" "$want" >&2
+        fi
+        sleep 3
+    done
+}
+
+# ---- Bastion: SSH from the internet into a desktop, through IsardVDI's SSH proxy -------------
+# The bastion checks your key (the one in your portal profile: 'isardvdi bastion key'), then logs
+# into the desktop over its VPN IP with the user and password stored in the desktop's settings.
+
+bastion_conn() {
+    # bastion_conn DESKTOP-ID. Stdout: "TARGET HOST PORT", checked, or dies saying why not.
+    local info target host port
+    info=$(api_get "/api/v4/item/desktop/$1/bastion/active") || exit 1
+    # SSH off first: a desktop with no bastion target yet reports bastion_enabled false too.
+    [[ $(jq -r '.ssh.enabled' <<< "$info") == true ]] || return 3
+    [[ $(jq -r '.bastion_enabled' <<< "$info") == true ]] || die "The bastion is switched off on this portal."
+    target=$(jq -r '.id // ""' <<< "$info")
+    host=$(jq -r '.bastion_domain // ""' <<< "$info")
+    port=$(jq -r '.bastion_ssh_port // "22" | tostring' <<< "$info")
+    # These reach ssh's command line.
+    [[ "$target" =~ $UUID_RE ]] || die "The server returned an invalid bastion target: $(sanitize "$target")"
+    [[ "$host" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]] \
+        || die "The server returned an invalid bastion host: $(sanitize "$host")"
+    [[ "$port" =~ ^[0-9]{1,5}$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 )) \
+        || die "The server returned an invalid bastion port: $(sanitize "$port")"
+    printf '%s %s %s' "$target" "$host" "$((10#$port))"
+}
+
+bastion_enable_hint() {
+    if [[ $TARGET_OWN -eq 1 ]]; then
+        echo "isardvdi bastion on --desktop $TARGET_ID"
+    elif [[ -n "$TARGET_DEP" ]]; then
+        echo "isardvdi bastion on $TARGET_DEP   (for the whole deployment)"
+    else
+        echo "isardvdi bastion on <deployment>"
+    fi
+}
+
+ssh_bastion() {
+    # ssh_bastion USER NO_START [SSH-ARGS...]. SSH into TARGET_ID through the bastion. Never returns.
+    local user="$1" no_start="$2"; shift 2
+    [[ -z "$user" ]] || die "-l can't be used through the bastion: it logs in as the user stored in the
+desktop's settings in the portal (its credentials), not as one you choose."
+    local conn rc=0 key
+    conn=$(bastion_conn "$TARGET_ID") || rc=$?
+    [[ $rc -ne 3 ]] || die "SSH through the bastion is off for this desktop. Switch it on with:
+    $(bastion_enable_hint)"
+    [[ $rc -eq 0 ]] || exit "$rc"
+    key=$(api_get "/api/v4/item/user/bastion-ssh-key" | jq -r '.ssh_key // ""') || exit 1
+    [[ -n "$key" ]] || die "Your portal profile has no SSH key, and the bastion only lets in that key.
+Add your public key: isardvdi bastion key ~/.ssh/id_ed25519.pub"
+
+    # The bastion only connects to a Started desktop that has its VPN IP. A student's desktop
+    # given by id alone has no known deployment, so no IP to watch: Started is enough there.
+    local need_ip=0
+    [[ $TARGET_OWN -eq 1 || -n "$TARGET_DEP" ]] && need_ip=1
+    rc=0
+    ensure_started "$no_start" "$need_ip" >/dev/null || rc=$?
+    if [[ $rc -eq 124 && $need_ip -eq 1 ]]; then
+        die "No VPN IP after ${START_TIMEOUT} s. The bastion reaches the desktop through its
+WireGuard VPN card: check inside it that the card is up and on DHCP (isardvdi console ...)."
+    fi
+    [[ $rc -ne 124 ]] || die "Timed out after ${START_TIMEOUT} s waiting for the desktop to start."
+    [[ $rc -eq 0 ]] || exit "$rc"
+
+    local target host port
+    read -r target host port <<< "$conn"
+    bastion_host_confirmed "$host:$port"
+    echo "Connecting through the bastion ($host:$port) ..." >&2
+    [[ -z "$SSH_NOTE" ]] || err "$SSH_NOTE"
+    # One host key for every desktop: the bastion's. The desktop's own key is checked by the
+    # bastion, not by you. ForwardAgent/ForwardX11=no as for VPN connections.
+    DISPLAY="" exec ssh -p "$port" -o ForwardAgent=no -o ForwardX11=no "${SSH_PRE[@]}" "$target@$host" "$@"
+}
+
+bastion_host_confirmed() {
+    # The bastion host comes from the server, and ssh would offer your keys to it and open a
+    # shell there. Remembered the first time; a different one later needs your yes.
+    local known
+    known=$(cat "$BASTION_HOST_FILE" 2>/dev/null || true)
+    [[ "$1" == "$known" ]] && return 0
+    if [[ -z "$known" ]]; then
+        err "Bastion: $1 (first use; remembered in $BASTION_HOST_FILE)."
+    else
+        err "The portal now names a different bastion: $1 (it was $known)."
+        confirm "Connect to $1?" || die "Not connected. If this is expected, delete $BASTION_HOST_FILE."
+    fi
+    printf '%s\n' "$1" | write_secret "$BASTION_HOST_FILE"
+}
+
+cmd_bastion() {
+    local sub="${1:-}"
+    [[ $# -gt 0 ]] && shift
+    case "$sub" in
+        status)  bastion_status "$@" ;;
+        on|off)  bastion_set "$sub" "$@" ;;
+        key)     bastion_key "$@" ;;
+        *) die "Usage: isardvdi bastion status <deployment> [<student>] | --desktop <desktop>
+       isardvdi bastion on|off <deployment>... [--port N] | --desktop <desktop> [--port N]
+       isardvdi bastion key [PUBLIC-KEY-FILE]" ;;
+    esac
+}
+
+# Bastion arguments: --desktop <desktop> (one of yours), or deployments (with on/off) / a
+# deployment and maybe a student (with status). Sets B_DESKTOP, B_PORT and the array B_POS.
+bastion_args() {
+    B_DESKTOP="" B_PORT="" B_POS=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --desktop) [[ $# -ge 2 ]] || die "--desktop needs a desktop"; B_DESKTOP="$2"; shift 2 ;;
+            --port) [[ $# -ge 2 && "$2" =~ ^[0-9]{1,5}$ ]] && (( 10#$2 >= 1 && 10#$2 <= 65535 )) \
+                        || die "--port needs a port number (1-65535)"
+                    B_PORT=$((10#$2)); shift 2 ;;
+            -*) die "Unknown flag: $1" ;;
+            *) B_POS+=("$1"); shift ;;
+        esac
+    done
+}
+
+bastion_status() {
+    bastion_args "$@"
+    [[ -z "$B_PORT" ]] || die "--port only applies to on"
+    if [[ -n "$B_DESKTOP" || ${#B_POS[@]} -eq 2 ]]; then
+        if [[ -n "$B_DESKTOP" ]]; then
+            [[ ${#B_POS[@]} -eq 0 ]] || die "Give either --desktop or a deployment, not both."
+            resolve_target "$B_DESKTOP"
+        else
+            resolve_target "${B_POS[@]}"
+        fi
+        local conn rc=0 target host port
+        conn=$(bastion_conn "$TARGET_ID") || rc=$?
+        if [[ $rc -eq 3 ]]; then
+            echo "SSH through the bastion: off. Switch it on with: $(bastion_enable_hint)"
+            return 0
+        fi
+        [[ $rc -eq 0 ]] || exit "$rc"
+        read -r target host port <<< "$conn"
+        echo "SSH through the bastion: on."
+        if [[ -n "$B_DESKTOP" ]]; then
+            echo "Connect with: isardvdi ssh $(printf '%q' "$B_DESKTOP")"
+        else
+            echo "Connect with: isardvdi ssh $(printf '%q %q' "${B_POS[0]}" "${B_POS[1]}")"
+        fi
+        echo "         (or: ssh $target@$host -p $port)"
+        return 0
+    fi
+    [[ ${#B_POS[@]} -eq 1 ]] || die "Usage: isardvdi bastion status <deployment> [<student>] | --desktop <desktop>"
+    local dep cfg
+    dep=$(find_deployment "${B_POS[0]}") || exit 1
+    cfg=$(api_get "/api/v4/item/deployment/$dep/bastion") || exit 1
+    jq -r "$JQ_CLEAN"' "SSH through the bastion: \(if .ssh.enabled then "on" else "off" end) (desktop port \(.ssh.port // 22 | clean))",
+           "HTTP through the bastion: \(if .http.enabled then "on" else "off" end)"' <<< "$cfg"
+}
+
+bastion_set() {
+    local action="$1"; shift
+    local on=false
+    [[ "$action" == on ]] && on=true
+    bastion_args "$@"
+    if [[ -n "$B_DESKTOP" ]]; then
+        [[ ${#B_POS[@]} -eq 0 ]] || die "Give either --desktop or deployments, not both."
+        resolve_target "$B_DESKTOP"
+        [[ $TARGET_OWN -eq 1 ]] || die "That desktop isn't yours. A student's desktop gets the bastion from its
+deployment: isardvdi bastion $action <deployment>"
+        # Read, change ssh, write back: this endpoint replaces the keys, HTTP settings and domains
+        # it is given, so pass the current ones along.
+        local cur new
+        cur=$(api_get "/api/v4/item/desktop/$TARGET_ID/bastion") || exit 1
+        new=$(jq -c --argjson on "$on" --arg port "$B_PORT" '{
+            ssh: ((.ssh // {}) + {enabled: $on, authorized_keys: (.ssh.authorized_keys // [])}
+                  + (if $port != "" then {port: ($port | tonumber)} else {} end)),
+            http: (.http // {enabled: false}),
+            domains: (.domains // [])}' <<< "$cur")
+        api_call PUT "/api/v4/item/desktop/$TARGET_ID/bastion" "$new" >/dev/null
+        echo "SSH through the bastion is now $action for $TARGET_ID."
+        [[ "$action" == off ]] || echo "Connect with: isardvdi ssh $(printf '%q' "$B_DESKTOP") --bastion"
+        return 0
+    fi
+    (( ${#B_POS[@]} )) || die "Usage: isardvdi bastion on|off <deployment>... [--port N] | --desktop <desktop> [--port N]"
+    local q dep cur new name
+    for q in "${B_POS[@]}"; do
+        dep=$(find_deployment "$q") || exit 1
+        cur=$(api_get "/api/v4/item/deployment/$dep/bastion") || exit 1
+        new=$(jq -c --argjson on "$on" --arg port "$B_PORT" '{
+            ssh: {enabled: $on, port: (if $port != "" then ($port | tonumber) else (.ssh.port // 22) end)},
+            http: (.http // {enabled: false})}' <<< "$cur")
+        api_call PUT "/api/v4/item/deployment/$dep/bastion" "$new" >/dev/null
+        name=$(list_deployments_json | jq -r --arg id "$dep" "$JQ_CLEAN"' .[] | select(.id == $id) | .name | clean')
+        echo "SSH through the bastion is now $action for every desktop of \"$name\"."
+    done
+    [[ "$action" == off ]] || echo "Connect with: isardvdi ssh <deployment> <student>"
+}
+
+bastion_key() {
+    local cur
+    if [[ $# -eq 0 ]]; then
+        cur=$(api_get "/api/v4/item/user/bastion-ssh-key" | jq -r '.ssh_key // ""') || exit 1
+        if [[ -z "$cur" ]]; then
+            echo "No SSH key in your portal profile. Add one: isardvdi bastion key ~/.ssh/id_ed25519.pub"
+        else
+            printf '%s\n' "$cur" | ssh-keygen -lf - 2>/dev/null \
+                || echo "A key is set, but it couldn't be read: $(sanitize "${cur:0:40}")..."
+        fi
+        return 0
+    fi
+    [[ $# -eq 1 ]] || die "Usage: isardvdi bastion key [PUBLIC-KEY-FILE]"
+    local file="$1" key
+    [[ -f "$file" ]] || die "No such file: $file"
+    # Only a public key leaves this computer: never send a private key by mistake.
+    grep -q 'PRIVATE KEY' "$file" && die "$file is a PRIVATE key. Give the .pub file next to it."
+    key=$(grep -vE '^[[:space:]]*(#|$)' "$file" | head -n 1) || key=""
+    [[ "$(grep -cvE '^[[:space:]]*(#|$)' "$file")" -eq 1 ]] || die "$file must hold exactly one public key."
+    [[ "$key" =~ ^(ssh-(ed25519|rsa)|ecdsa-sha2-nistp(256|384|521)|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)\ [A-Za-z0-9+/=]+(\ .*)?$ ]] \
+        || die "$file doesn't look like an SSH public key."
+    printf '%s\n' "$key" | ssh-keygen -lf - >/dev/null 2>&1 || die "$file doesn't look like an SSH public key."
+    api_call PUT "/api/v4/item/user/bastion-ssh-key" "$(jq -nc --arg k "$key" '{ssh_key: $k}')" >/dev/null
+    echo "Your portal profile's SSH key is now: $(printf '%s\n' "$key" | ssh-keygen -lf -)"
+    echo "The bastion lets this key into your desktops and your deployments' desktops."
+}
+
+# ---- Web session: keep the portal logged in, in the browser ----------------------------------
+# The portal ends a web session that nobody renewed for a while (a closed tab, a computer asleep),
+# and the page then asks for a sign-in. Its page renews its token itself, even an expired one, as
+# long as the session still lives on the server. 'web keepalive' renews that session with the
+# browser's own token, so it stays alive: up to the portal's maximum session time, never beyond.
+# The new token it gets back is thrown away; the browser renews its own when it needs to.
+
+cmd_web() {
+    local sub="${1:-}"
+    [[ $# -gt 0 ]] && shift
+    case "$sub" in
+        keepalive)  web_keepalive "$@" ;;
+        pull)       web_pull "$@" ;;
+        push)       web_push "$@" ;;
+        extension)  web_extension "$@" ;;
+        link)       web_link "$@" ;;
+        token)      web_token "$@" ;;     # internal: what 'web pull' runs over SSH
+        receive)    web_receive "$@" ;;   # internal: what 'web push' runs over SSH
+        *) die "Usage: isardvdi web keepalive
+       isardvdi web pull [--from [USER@]HOST] [--print]
+       isardvdi web push [--to [USER@]HOST]
+       isardvdi web extension [DIR]
+       isardvdi web link [USER@]HOST [--cloudflare]" ;;
+    esac
+}
+
+# The browser's own session token (yours: the API key's account), expired or not. Exit 3 if none.
+web_browser_token() {
+    local tkn
+    tkn=$(browser_portal_token "$(apikey_user_id)" 60 --allow-expired 2>/dev/null) || {
+        err "No portal session in this computer's browsers: sign in to $URL in your browser."
+        exit 3
+    }
+    printf '%s' "$tkn"
+}
+
+web_renew() {
+    # web_renew TOKEN. Renews TOKEN's session on the server; stdout: the new token (same session,
+    # valid for the portal's token time). Exit 4 if the session has ended, 75 no answer, 1 else.
+    local tkn="$1" resp status body new old_exp
+    old_exp=$(jwt_exp "$tkn")
+    resp=$(curl -sS -X POST -w '\n%{http_code}' --proto =https --connect-timeout 15 --max-time 60 \
+        -H @<(printf 'Authorization: Bearer %s\n' "$tkn") -H 'Content-Type: application/json' \
+        --data-binary '{}' "$URL/authentication/renew") || resp=$'\n000'
+    status="${resp##*$'\n'}"
+    body="${resp%$'\n'*}"
+    case "$status" in
+        200) ;;
+        401|403)
+            err "The web session has ended (its maximum time, or nothing renewed it in time): sign in
+again to $URL in your browser."
+            # The browser saves its cookies a little later: right after a sign-in, the one on
+            # disk can still be the old session's.
+            if [[ "$old_exp" =~ ^[0-9]+$ ]] && (( old_exp < $(date +%s) )); then
+                err "If you signed in during the last minute, the browser may not have saved it yet: try again shortly."
+            fi
+            exit 4 ;;
+        000|5*) err "No answer from $URL (HTTP $status). Try again later."; exit 75 ;;
+        *) err "HTTP $status on POST /authentication/renew: $(sanitize "${body:0:200}")"; exit 1 ;;
+    esac
+    new=$(jq -r '.token // empty' <<< "$body" 2>/dev/null) || new=""
+    printf '%s' "$new"
+}
+
+web_keepalive() {
+    # Exit status: 0 renewed; 3 no portal session in this computer's browsers; 4 the session has
+    # ended (sign in again in the browser); 75 no answer or a server error (try again later).
+    [[ $# -eq 0 ]] || die "Usage: isardvdi web keepalive"
+    load_config
+    local tkn new exp left
+    tkn=$(web_browser_token) || exit $?
+    new=$(web_renew "$tkn") || exit $?
+    unset tkn
+    exp=$(jwt_exp "$new")
+    if [[ "$exp" =~ ^[0-9]+$ ]]; then
+        left=$(( (exp - $(date +%s)) / 60 ))
+        echo "Web session renewed: valid until $(fmt_epoch "$exp") ($left min)."
+    else
+        echo "Web session renewed."
+    fi
+}
+
+# ---- Sharing one web session between your computers ------------------------------------------
+# IsardVDI keeps one session per user: signing in on a second computer logs the first one out.
+# The portal doesn't tie a session to an address (checked on the school's portal: a session made
+# at home renews from IsardVDI's own network), so both browsers can use the same session. The
+# laptop reaches this PC by SSH, so it does the talking: 'web pull' fetches the PC browser's
+# session, 'web push' sends the laptop's. A small browser extension then installs it in the
+# browser ('isardvdi web extension'): a bookmarklet can't, the portal's script policy and Vivaldi
+# block it. Nothing is stored anywhere else.
+
+# A session about to be installed in a browser: a portal login token (not an API key) of the API
+# key's account, not expired. Dies saying why not.
+check_shared_token() {
+    local payload uid
+    payload=$(jwt_payload "$1")
+    [[ -n "$payload" ]] || die "That is not an IsardVDI session (not a token)."
+    jq -e '(.type // "login") == "login" and .session_id != "api-key"' >/dev/null <<< "$payload" \
+        || die "That is not a portal session (an API key, or another kind of token)."
+    jq -e --argjson now "$(date +%s)" '(.exp // 0) > $now' >/dev/null <<< "$payload" \
+        || die "That session token has expired."
+    uid=$(apikey_user_id)
+    if [[ -n "$uid" && $(jq -r '.data.user_id // ""' <<< "$payload") != "$uid" ]]; then
+        die "That session belongs to another IsardVDI account than this computer's API key: not used."
+    fi
+}
+
+# The other computer, [USER@]HOST or a Host of ~/.ssh/config: from --from/--to, else the one
+# remembered. A new one is remembered (the config file is shell code: validated, and quoted).
+web_peer() {
+    local peer="$1" tmp
+    if [[ -z "$peer" ]]; then
+        printf '%s' "${WEB_PEER:-}"
+        return 0
+    fi
+    [[ "$peer" =~ ^([A-Za-z0-9][A-Za-z0-9._-]*@)?[A-Za-z0-9][A-Za-z0-9._-]*$ ]] \
+        || die "Not an SSH destination: $(sanitize "$peer") (use USER@HOST or a Host from ~/.ssh/config)."
+    if [[ "${WEB_PEER:-}" != "$peer" ]]; then
+        tmp=$( { grep -v '^WEB_PEER=' "$CONF_FILE" || true; printf 'WEB_PEER=%q\n' "$peer"; } )
+        printf '%s\n' "$tmp" | write_secret "$CONF_FILE"
+        err "Remembered the other computer: $peer"
+    fi
+    printf '%s' "$peer"
+}
+
+# Runs the CLI on the other computer: `isardvdi WORDS` (fixed words from this file only: "web
+# token", "web receive", "apikey print"), with its desktop session's keyring (where the API key and
+# the browser's cookie key are). Stdin and stdout are the SSH pipe.
+peer_ssh() {
+    local peer="$1" words="$2"
+    [[ "$words" =~ ^(web\ token|web\ receive|apikey\ print)$ ]] || die "Internal error: peer_ssh $words"
+    # shellcheck disable=SC2016  # expanded by the remote shell
+    local remote='p="$HOME/.local/bin/isardvdi"; [ -x "$p" ] || p=isardvdi; DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$(id -u)/bus}" exec "$p" '"$words"
+    ssh -T -o ForwardAgent=no -o ForwardX11=no -- "$peer" "$remote"
+}
+
+web_token() {
+    # Internal: renews this computer's browser session and prints the new token, for 'web pull'
+    # on the other computer. Only into a pipe: a session must never land on a screen.
+    [[ $# -eq 0 ]] || die "Usage: isardvdi web token (it's run by 'isardvdi web pull' on the other computer)"
+    [[ ! -t 1 ]] || die "'web token' prints a live session: it only writes into a pipe (it's what 'isardvdi web pull' runs here over SSH)."
+    load_config
+    local tkn new
+    tkn=$(web_browser_token) || exit $?
+    new=$(web_renew "$tkn") || exit $?
+    check_shared_token "$new"
+    printf '%s\n' "$new"
+}
+
+web_receive() {
+    # Internal: stores a session sent by 'web push' from the other computer, for 'web pull' here.
+    [[ $# -eq 0 ]] || die "Usage: isardvdi web receive (it's run by 'isardvdi web push' on the other computer)"
+    [[ ! -t 0 ]] || die "'web receive' reads a session from a pipe (it's what 'isardvdi web push' runs here over SSH)."
+    load_config
+    local tkn
+    read -r tkn || true
+    tkn="${tkn//[[:space:]]/}"
+    check_shared_token "$tkn"
+    printf '%s\n' "$tkn" | write_secret "$WEB_SESSION_FILE"
+    echo "Received the session (until $(fmt_epoch "$(jwt_exp "$tkn")"), renewable). Here: isardvdi web pull"
+}
+
+# Puts a session on this computer's clipboard so that clipboard histories don't keep it, and clears
+# it after a minute. Linux desktop: lib/secret_clipboard.py (Qt). WSL: the Windows clipboard,
+# excluded from its history and cloud sync. Fails if neither is possible.
+web_clipboard() {
+    local tkn="$1"
+    if grep -qi microsoft /proc/version 2>/dev/null && command -v powershell.exe >/dev/null 2>&1; then
+        # The token on stdin, never on a command line. -STA: the clipboard needs it.
+        # shellcheck disable=SC2016  # PowerShell code
+        local ps='$t=[Console]::In.ReadLine(); Add-Type -AssemblyName System.Windows.Forms;
+$d=New-Object System.Windows.Forms.DataObject; $d.SetText($t);
+$z=New-Object System.IO.MemoryStream(,[byte[]](0,0,0,0));
+$d.SetData("ExcludeClipboardContentFromMonitorProcessing",$z); $d.SetData("CanIncludeInClipboardHistory",$z); $d.SetData("CanUploadToCloudClipboard",$z);
+[System.Windows.Forms.Clipboard]::SetDataObject($d,$true); Start-Sleep -Seconds 60;
+if ([System.Windows.Forms.Clipboard]::GetText() -eq $t) { [System.Windows.Forms.Clipboard]::Clear() }'
+        printf '%s\n' "$tkn" | nohup powershell.exe -NoProfile -NonInteractive -STA -Command "$ps" >/dev/null 2>&1 &
+        disown 2>/dev/null || true
+        return 0
+    fi
+    [[ -e "$CLIPBOARD_HELPER" ]] || return 1
+    check_helper "$CLIPBOARD_HELPER"
+    printf '%s\n' "$tkn" | python3 -I "$CLIPBOARD_HELPER" --seconds 60
+}
+
+web_pull() {
+    # The session to use in this computer's browser: the other computer's (over SSH, from
+    # --from or the one remembered), else one it pushed here. Always renewed first, so it's fresh.
+    local from="" print=0 peer tkn rc=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --from) [[ $# -ge 2 ]] || die "--from needs [USER@]HOST"; from="$2"; shift 2 ;;
+            --print) print=1; shift ;;
+            *) die "Usage: isardvdi web pull [--from [USER@]HOST] [--print]" ;;
+        esac
+    done
+    load_config
+    peer=$(web_peer "$from")
+    if [[ -n "$peer" ]]; then
+        tkn=$(peer_ssh "$peer" "web token" </dev/null) || rc=$?   # nothing to send: don't hold the terminal
+        [[ $rc -eq 0 ]] || die "Couldn't get the session from $peer (exit $rc; see above)."
+    elif [[ -f "$WEB_SESSION_FILE" ]]; then
+        tkn=$(web_renew "$(cat "$WEB_SESSION_FILE")") || { rc=$?; rm -f "$WEB_SESSION_FILE"; exit "$rc"; }
+        printf '%s\n' "$tkn" | write_secret "$WEB_SESSION_FILE"
+    else
+        die "No other computer to pull from. Once: isardvdi web pull --from [USER@]HOST
+(the computer whose browser is signed in; a Host from ~/.ssh/config works too)."
+    fi
+    tkn="${tkn//[[:space:]]/}"
+    check_shared_token "$tkn"
+    if [[ $print -eq 1 ]]; then
+        [[ ! -t 1 ]] || die "--print writes a live session: only into a pipe, never to the screen."
+        printf '%s\n' "$tkn"
+        return 0
+    fi
+    web_clipboard "$tkn" || die "No clipboard to put it on here (a desktop session is needed)."
+    echo "Session copied: it stays on the clipboard for 60 s and out of clipboard history."
+    echo "Now, in your browser, click the 'IsardVDI session' extension's button: Use the shared session"
+    echo "(once: isardvdi web extension)."
+}
+
+web_push() {
+    # Sends this computer's session to the other one ('web pull' there installs it). From this
+    # computer's browser if it can be read, else pasted (the extension's "Copy this browser's
+    # session" button copies it).
+    local to="" peer tkn rc=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --to) [[ $# -ge 2 ]] || die "--to needs [USER@]HOST"; to="$2"; shift 2 ;;
+            *) die "Usage: isardvdi web push [--to [USER@]HOST]" ;;
+        esac
+    done
+    load_config
+    peer=$(web_peer "$to")
+    [[ -n "$peer" ]] || die "Where to? Once: isardvdi web push --to [USER@]HOST"
+    tkn=$(browser_portal_token "$(apikey_user_id)" 60 --allow-expired 2>/dev/null) || tkn=$(read_portal_token)
+    tkn=$(web_renew "$tkn") || exit $?
+    check_shared_token "$tkn"
+    printf '%s\n' "$tkn" | peer_ssh "$peer" "web receive" || rc=$?
+    [[ $rc -eq 0 ]] || die "Couldn't send the session to $peer (exit $rc; see above)."
+    echo "Sent. On that computer: isardvdi web pull, then the extension's button."
+}
+
+web_link() {
+    # Sets up the other computer once: an entry 'isardvdi-peer' in ~/.ssh/config (through Cloudflare
+    # Access with --cloudflare, finding cloudflared or, on WSL, cloudflared.exe), remembered for
+    # 'web pull' and 'web push', and a test connection.
+    local dest="" cf=0 user host proxy="" cfbin block cfg="$HOME/.ssh/config" tmp
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --cloudflare) cf=1; shift ;;
+            -*) die "Unknown flag: $1" ;;
+            *) [[ -z "$dest" ]] || die "Usage: isardvdi web link [USER@]HOST [--cloudflare]"; dest="$1"; shift ;;
+        esac
+    done
+    [[ -n "$dest" ]] || die "Usage: isardvdi web link [USER@]HOST [--cloudflare]   (the computer whose browser you share)"
+    [[ "$dest" =~ ^(([A-Za-z0-9][A-Za-z0-9._-]*)@)?([A-Za-z0-9][A-Za-z0-9.-]*)$ ]] \
+        || die "Not an SSH destination: $(sanitize "$dest")"
+    user="${BASH_REMATCH[2]}" host="${BASH_REMATCH[3]}"
+    if [[ $cf -eq 1 ]]; then
+        cfbin=$(command -v cloudflared || command -v cloudflared.exe || true)
+        [[ -n "$cfbin" ]] || die "cloudflared isn't installed here (nor cloudflared.exe from Windows). Install it:
+https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/"
+        # ssh runs ProxyCommand with a shell: the path is quoted, and may not contain quoting characters.
+        [[ "$cfbin" != *[\"\$\`\\]* ]] || die "Unusual cloudflared path: $(sanitize "$cfbin")"
+        proxy="    ProxyCommand \"$cfbin\" access ssh --hostname %h"
+    fi
+    block="# isardvdi-cli: the other computer for 'isardvdi web pull/push' (isardvdi web link)
+Host isardvdi-peer
+    HostName $host${user:+
+    User $user}${proxy:+
+$proxy}
+# isardvdi-cli end"
+    mkdir -p "$HOME/.ssh"
+    chmod 700 "$HOME/.ssh"
+    [[ ! -L "$cfg" ]] || die "Refusing to rewrite $cfg: it is a symlink."
+    # Replace our previous block, keep everything else. Ours goes first: ssh uses the first match.
+    tmp=$( { printf '%s\n\n' "$block"; [[ -f "$cfg" ]] && awk '
+        /^# isardvdi-cli: the other computer/ {skip=1}
+        !skip {print}
+        /^# isardvdi-cli end/ {skip=0}' "$cfg"; } )
+    printf '%s\n' "$tmp" | write_secret "$cfg"
+    load_config
+    web_peer isardvdi-peer >/dev/null
+    echo "Wrote the SSH entry 'isardvdi-peer' ($dest${proxy:+, through Cloudflare Access}) to $cfg."
+    echo "Testing the connection (the first time, Cloudflare may open a sign-in page)..."
+    if ssh -o ConnectTimeout=60 -o ForwardAgent=no -o ForwardX11=no -- isardvdi-peer true </dev/null; then
+        echo "Connected. Now: isardvdi web pull  (or: isardvdi web push)"
+    else
+        die "The connection failed (see above). Fix it, then try: ssh isardvdi-peer true"
+    fi
+}
+
+web_extension() {
+    # Writes the 'IsardVDI session' browser extension (Chromium: Vivaldi, Chrome, Edge) for this
+    # portal into DIR. Its button installs a pulled session through the browser's cookie API (a
+    # page's script policy can't block that, unlike a bookmarklet), then empties the clipboard; a
+    # second button copies this browser's session for 'web push'.
+    [[ $# -le 1 ]] || die "Usage: isardvdi web extension [DIR]"
+    load_config
+    local dir="${1:-}" host winhome
+    host="${URL#https://}"
+    host="${host%%/*}"
+    if [[ -z "$dir" ]]; then
+        dir="${XDG_DATA_HOME:-$HOME/.local/share}/isardvdi-cli/browser-extension"
+        # WSL: the browser runs on Windows and must see the folder.
+        if grep -qi microsoft /proc/version 2>/dev/null && command -v cmd.exe >/dev/null 2>&1 \
+            && winhome=$(cmd.exe /c 'echo %USERPROFILE%' 2>/dev/null | tr -d '\r') && [[ -n "$winhome" ]]; then
+            dir="$(wslpath "$winhome")/isardvdi-session-extension"
+        fi
+    fi
+    [[ ! -L "$dir" ]] || die "Refusing to write into $dir: it is a symlink."
+    mkdir -p "$dir"
+    jq -n --arg host "$host" '{
+        manifest_version: 3,
+        name: "IsardVDI session",
+        version: "1.0",
+        description: "Use the IsardVDI web session of your other computer (isardvdi web pull), or copy this one (isardvdi web push).",
+        permissions: ["cookies", "clipboardRead", "clipboardWrite", "tabs"],
+        host_permissions: ["https://\($host)/*"],
+        action: {default_popup: "popup.html", default_title: "IsardVDI session"}
+    }' > "$dir/manifest.json"
+    cat > "$dir/popup.html" <<'EOF'
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  body { font: 13px system-ui, sans-serif; margin: 12px; width: 260px; }
+  button { display: block; width: 100%; margin: 6px 0; padding: 7px; font: inherit; cursor: pointer; }
+  #status { margin-top: 8px; color: #555; min-height: 2.6em; }
+</style>
+<b>IsardVDI session</b>
+<button id="use">Use the shared session</button>
+<button id="copy">Copy this browser's session</button>
+<div id="status"></div>
+<script src="popup.js"></script>
+EOF
+    {
+        printf "const PORTAL = 'https://%s';\n" "$host"
+        cat <<'EOF'
+const status = (t) => { document.getElementById('status').textContent = t; };
+const claims = (t) => {
+  try { return JSON.parse(atob(t.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))); } catch { return null; }
+};
+// A portal session: a login token, not an API key, not expired.
+const valid = (t) => {
+  const c = /^[\w-]+\.[\w-]+\.[\w-]+$/.test(t) && claims(t);
+  return c && (c.type || 'login') === 'login' && c.session_id !== 'api-key' && c.exp * 1000 > Date.now() ? c : null;
+};
+const hhmm = (s) => new Date(s * 1000).toTimeString().slice(0, 5);
+
+document.getElementById('use').onclick = async () => {
+  let t = '';
+  try { t = (await navigator.clipboard.readText()).trim(); } catch (e) { status('Can\'t read the clipboard: ' + e.message); return; }
+  const c = valid(t);
+  if (!c) { status('No IsardVDI session on the clipboard. Run: isardvdi web pull'); return; }
+  await chrome.cookies.set({ url: PORTAL + '/', name: 'isardvdi_session', value: t, path: '/', secure: true, sameSite: 'strict' });
+  try { await navigator.clipboard.writeText(''); } catch {}  // don't leave it on the clipboard
+  const [tab] = await chrome.tabs.query({ url: PORTAL + '/*' });
+  if (tab) await chrome.tabs.update(tab.id, { url: PORTAL + '/desktops', active: true });
+  else await chrome.tabs.create({ url: PORTAL + '/desktops' });
+  status('Signed in as ' + ((c.data && c.data.name) || 'you') + ', session until ' + hhmm(c.exp) + ' (renewable).');
+};
+
+document.getElementById('copy').onclick = async () => {
+  const c = await chrome.cookies.get({ url: PORTAL + '/', name: 'isardvdi_session' })
+         || await chrome.cookies.get({ url: PORTAL + '/', name: 'authorization' });
+  if (!c || !claims(c.value)) { status('No IsardVDI session in this browser: sign in to the portal first.'); return; }
+  await navigator.clipboard.writeText(c.value);
+  status('Copied. Now run: isardvdi web push (and paste it if asked). Copy something else afterwards.');
+};
+EOF
+    } > "$dir/popup.js"
+    echo "Wrote the 'IsardVDI session' extension to: $dir"
+    echo "Load it once: open vivaldi://extensions (or chrome:// / edge://), switch on Developer mode,"
+    echo "click 'Load unpacked' and pick that folder. Then pin its button to the toolbar."
+}
+
+# ---- Schedules: start deployments a few minutes before each class (systemd user timers) ------
+# Kept in $SCHED_FILE as [{name, slots: ["Tue 15:00"...], before: MIN, deployments: [{id, name}],
+# groups: [...], enabled}]. Each schedule gets a timer that runs 'isardvdi schedule run NAME'.
+# Running twice (this computer and a laptop, say) is harmless: only Stopped/Failed desktops are
+# started, and IsardVDI ignores a start of a desktop that is already starting or started.
+
+sched_json() { if [[ -f "$SCHED_FILE" ]]; then cat "$SCHED_FILE"; else echo '[]'; fi; }
+sched_save() {
+    jq -e 'type == "array"' >/dev/null <<< "$1" || die "Internal error: bad schedule data."
+    jq . <<< "$1" | write_secret "$SCHED_FILE"
+}
+sched_get() { sched_json | jq -e --arg n "$1" '.[] | select(.name == $n)' 2>/dev/null; }
+sched_unit() { echo "isardvdi-schedule-$1"; }
+
+# Day name (English or Catalan, any case) → Mon..Sun; empty if unknown.
+day_norm() {
+    case "${1,,}" in
+        mon|monday|dl|dilluns)       echo Mon ;;
+        tue|tuesday|dt|dimarts)      echo Tue ;;
+        wed|wednesday|dc|dimecres)   echo Wed ;;
+        thu|thursday|dj|dijous)      echo Thu ;;
+        fri|friday|dv|divendres)     echo Fri ;;
+        sat|saturday|ds|dissabte)    echo Sat ;;
+        sun|sunday|dg|diumenge)      echo Sun ;;
+    esac
+}
+
+# "tue,thu 15:00" → one normalised slot per line ("Tue 15:00"); dies on anything else.
+parse_slot() {
+    local days time extra d n
+    read -r days time extra <<< "$1"
+    [[ -n "$days" && -n "$time" && -z "${extra:-}" ]] || die "Bad --at \"$1\": use DAY HH:MM, e.g. \"tue 15:00\" or \"mon,fri 18:30\"."
+    [[ "$time" =~ ^([01]?[0-9]|2[0-3]):([0-5][0-9])$ ]] || die "Bad time \"$time\" in --at \"$1\": use HH:MM (24 h)."
+    time=$(printf '%02d:%s' "$((10#${BASH_REMATCH[1]}))" "${BASH_REMATCH[2]}")
+    for d in ${days//,/ }; do
+        n=$(day_norm "$d")
+        [[ -n "$n" ]] || die "Unknown day \"$d\" in --at \"$1\" (mon..sun, or dl dt dc dj dv ds dg)."
+        echo "$n $time"
+    done
+}
+
+# "Tue 15:00" minus MIN minutes → "Tue 14:58" (crossing midnight moves to the day before).
+slot_minus() {
+    local day="${1%% *}" hm="${1##* }" i t
+    for i in "${!DAYS[@]}"; do [[ "${DAYS[$i]}" == "$day" ]] && break; done
+    t=$(( i * 1440 + 10#${hm%%:*} * 60 + 10#${hm##*:} - $2 ))
+    t=$(( (t % 10080 + 10080) % 10080 ))
+    printf '%s %02d:%02d' "${DAYS[$((t / 1440))]}" "$(( t % 1440 / 60 ))" "$(( t % 60 ))"
+}
+
+sched_cmd_path() {
+    # The timer runs this same program, by absolute path.
+    local p
+    p=$(readlink -f "$0" 2>/dev/null) || p="$0"
+    [[ "$p" == /* && "$p" != *[[:space:]%\\\"\']* ]] || die "Can't use \"$p\" in a systemd unit: install isardvdi in a path without spaces."
+    printf '%s' "$p"
+}
+
+sched_systemctl() { systemctl --user "$@"; }
+# Checked before a schedule is saved, so none is left without its timer.
+sched_need_systemd() {
+    command -v systemctl >/dev/null 2>&1 && sched_systemctl show-environment >/dev/null 2>&1 \
+        || die "Schedules need a running systemd user session (systemctl --user), which isn't
+available here (WSL without systemd, or SSH without a desktop login?). Nothing was changed."
+}
+
+# Saves NEW-JSON as the schedules and brings the timers of the NAMEs in line. If systemd refuses,
+# the previous schedules come back, so the file never lists a schedule without its timer.
+sched_commit() {
+    local new="$1" old n; shift
+    old=$(sched_json)
+    sched_save "$new"
+    if ! ( for n in "$@"; do sched_sync "$n" || exit 1; done ); then
+        sched_save "$old"
+        ( for n in "$@"; do sched_sync "$n" || exit 1; done ) >/dev/null 2>&1 || true
+        die "systemd refused the timer (see above). Nothing was changed."
+    fi
+}
+
+# Writes (or removes) the systemd units of schedule $1 to match the file, and (re)starts its timer.
+sched_sync() {
+    local name="$1" s unit slot cal
+    unit=$(sched_unit "$name")
+    s=$(sched_get "$name") || s=""
+    if [[ -z "$s" ]]; then
+        sched_systemctl disable --now "$unit.timer" >/dev/null 2>&1 || true
+        rm -f "$SYSTEMD_USER_DIR/$unit.timer" "$SYSTEMD_USER_DIR/$unit.service"
+        sched_systemctl daemon-reload 2>/dev/null || true
+        return 0
+    fi
+    mkdir -p "$SYSTEMD_USER_DIR"
+    printf '[Unit]\nDescription=IsardVDI: start the desktops of schedule %s\n\n[Service]\nType=oneshot\nExecStart=%s schedule run %s --from-timer\nTimeoutStartSec=15min\n' \
+        "$name" "$(sched_cmd_path)" "$name" > "$SYSTEMD_USER_DIR/$unit.service"
+    {
+        printf '[Unit]\nDescription=IsardVDI: start the desktops of schedule %s before class\n\n[Timer]\n' "$name"
+        while IFS= read -r slot; do
+            cal=$(slot_minus "$slot" "$(jq -r '.before' <<< "$s")")
+            printf 'OnCalendar=%s *-*-* %s:00\n' "${cal%% *}" "${cal##* }"
+        done < <(jq -r '.slots[]' <<< "$s")
+        # No Persistent=: a computer that was off at start time must not start the desktops of a
+        # class that is long over when it comes back.
+        printf 'AccuracySec=1s\n\n[Install]\nWantedBy=timers.target\n'
+    } > "$SYSTEMD_USER_DIR/$unit.timer"
+    # Explicit "|| die": sched_commit runs this where set -e is off.
+    sched_systemctl daemon-reload || die "systemctl --user daemon-reload failed."
+    if [[ $(jq -r '.enabled' <<< "$s") == true ]]; then
+        sched_systemctl enable "$unit.timer" >/dev/null || die "Could not enable $unit.timer."
+        sched_systemctl restart "$unit.timer" || die "Could not start $unit.timer."
+    else
+        sched_systemctl disable --now "$unit.timer" >/dev/null 2>&1 || true
+    fi
+}
+
+cmd_schedule() {
+    local sub="${1:-list}"
+    [[ $# -gt 0 ]] && shift
+    case "$sub" in
+        list|ls)          sched_list "$@" ;;
+        add)              sched_add "$@" ;;
+        edit)             sched_edit "$@" ;;
+        remove|rm|delete) sched_remove "$@" ;;
+        enable|disable)   sched_enable "$sub" "$@" ;;
+        run)              sched_run "$@" ;;
+        test-push)        sched_test_push "$@" ;;
+        *) die "Usage: isardvdi schedule list [--json]
+       isardvdi schedule add NAME --at \"DAY HH:MM\"... --deployment D... [--group G]... [--before MIN]
+       isardvdi schedule edit NAME [--at ...]... [--deployment ...]... [--group ...]... [--no-group]
+                                   [--before MIN] [--rename NEW]
+       isardvdi schedule remove|enable|disable|run NAME
+       isardvdi schedule test-push" ;;
+    esac
+}
+
+# Options shared by add and edit. Sets S_SLOTS, S_DEPS (JSON arrays or empty when not given),
+# S_GROUPS (JSON array, or empty), S_BEFORE, S_RENAME.
+sched_opts() {
+    S_SLOTS="" S_DEPS="" S_GROUPS="" S_BEFORE="" S_RENAME=""
+    local slots=() deps=() groups=() no_group=0 dep_json id
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --at)         [[ $# -ge 2 ]] || die "--at needs \"DAY HH:MM\""
+                          parse_slot "$2" >/dev/null   # dies here on a bad slot
+                          mapfile -t -O "${#slots[@]}" slots < <(parse_slot "$2"); shift 2 ;;
+            --deployment) [[ $# -ge 2 ]] || die "--deployment needs a deployment"; deps+=("$2"); shift 2 ;;
+            --group)      [[ $# -ge 2 ]] || die "--group needs a name"; groups+=("$2"); shift 2 ;;
+            --no-group)   no_group=1; shift ;;
+            --before)     [[ $# -ge 2 && "$2" =~ ^[0-9]{1,3}$ ]] && (( 10#$2 <= 120 )) \
+                              || die "--before needs minutes (0-120)"
+                          S_BEFORE=$((10#$2)); shift 2 ;;
+            --rename)     [[ $# -ge 2 ]] || die "--rename needs a name"; S_RENAME="$2"; shift 2 ;;
+            *) die "Unknown option: $1" ;;
+        esac
+    done
+    (( ${#slots[@]} )) && S_SLOTS=$(printf '%s\n' "${slots[@]}" | jq -Rsc 'split("\n") | map(select(. != "")) | unique
+        | sort_by(. as $s | ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"] | index($s[0:3]), $s)')
+    if (( ${#deps[@]} )); then
+        dep_json='[]'
+        local all q
+        all=$(list_deployments_json) || exit 1
+        for q in "${deps[@]}"; do
+            id=$(find_deployment "$q") || exit 1
+            dep_json=$(jq -c --arg id "$id" --argjson all "$all" \
+                '. + [{id: $id, name: ([$all[] | select(.id == $id) | .name][0] // $id)}] | unique_by(.id)' <<< "$dep_json")
+        done
+        S_DEPS="$dep_json"
+    fi
+    (( no_group )) && S_GROUPS='[]'
+    (( ${#groups[@]} )) && S_GROUPS=$(printf '%s\n' "${groups[@]}" | jq -Rsc 'split("\n") | map(select(. != ""))')
+    return 0
+}
+
+sched_add() {
+    sched_need_systemd
+    [[ $# -ge 1 && "$1" != -* ]] || die "Usage: isardvdi schedule add NAME --at \"DAY HH:MM\"... --deployment D... [--group G]... [--before MIN]"
+    local name="$1"; shift
+    [[ "$name" =~ $SCHED_NAME_RE ]] || die "Bad name \"$name\": lowercase letters, digits and -, up to 32 (e.g. aso, sgbd, bd)."
+    sched_get "$name" >/dev/null && die "There is already a schedule \"$name\". Change it with: isardvdi schedule edit $name"
+    sched_opts "$@"
+    [[ -z "$S_RENAME" ]] || die "--rename only applies to edit"
+    [[ -n "$S_SLOTS" ]] || die "Give at least one --at \"DAY HH:MM\" (the time the class starts)."
+    [[ -n "$S_DEPS" ]] || die "Give at least one --deployment."
+    local entry all
+    entry=$(jq -nc --arg n "$name" --argjson sl "$S_SLOTS" --argjson d "$S_DEPS" \
+        --argjson g "${S_GROUPS:-[]}" --argjson b "${S_BEFORE:-2}" \
+        '{name: $n, slots: $sl, before: $b, deployments: $d, groups: $g, enabled: true}')
+    all=$(sched_json | jq -c --argjson e "$entry" '. + [$e]')
+    sched_commit "$all" "$name"
+    sched_list "$name"
+}
+
+sched_edit() {
+    sched_need_systemd
+    [[ $# -ge 1 && "$1" != -* ]] || die "Usage: isardvdi schedule edit NAME [--at ...]... [--deployment ...]... [--group ...]... [--no-group] [--before MIN] [--rename NEW]"
+    local name="$1"; shift
+    sched_get "$name" >/dev/null || die "No schedule \"$name\". See: isardvdi schedule list"
+    (( $# )) || die "Nothing to change. Options: --at, --deployment, --group, --no-group, --before, --rename"
+    sched_opts "$@"
+    local new="$name"
+    if [[ -n "$S_RENAME" ]]; then
+        new="$S_RENAME"
+        [[ "$new" =~ $SCHED_NAME_RE ]] || die "Bad name \"$new\": lowercase letters, digits and -, up to 32."
+        [[ "$new" == "$name" ]] || ! sched_get "$new" >/dev/null || die "There is already a schedule \"$new\"."
+    fi
+    local all
+    all=$(sched_json | jq -c --arg n "$name" --arg new "$new" --arg sl "$S_SLOTS" --arg d "$S_DEPS" \
+            --arg g "$S_GROUPS" --arg b "$S_BEFORE" '
+        map(if .name == $n then
+              .name = $new
+              | (if $sl != "" then .slots = ($sl | fromjson) else . end)
+              | (if $d != "" then .deployments = ($d | fromjson) else . end)
+              | (if $g != "" then .groups = ($g | fromjson) else . end)
+              | (if $b != "" then .before = ($b | tonumber) else . end)
+            else . end)')
+    if [[ "$new" == "$name" ]]; then
+        sched_commit "$all" "$name"
+    else
+        sched_commit "$all" "$name" "$new"   # the old name's units go, the new name's come
+    fi
+    sched_list "$new"
+}
+
+sched_remove() {
+    [[ $# -eq 1 ]] || die "Usage: isardvdi schedule remove NAME"
+    sched_get "$1" >/dev/null || die "No schedule \"$1\". See: isardvdi schedule list"
+    sched_commit "$(sched_json | jq -c --arg n "$1" 'map(select(.name != $n))')" "$1"
+    echo "Removed schedule \"$1\" (its desktops are not touched)."
+}
+
+sched_enable() {
+    sched_need_systemd
+    local action="$1"; shift
+    [[ $# -eq 1 ]] || die "Usage: isardvdi schedule $action NAME"
+    sched_get "$1" >/dev/null || die "No schedule \"$1\". See: isardvdi schedule list"
+    sched_commit "$(sched_json | jq -c --arg n "$1" --argjson on "$([[ $action == enable ]] && echo true || echo false)" \
+        'map(if .name == $n then .enabled = $on else . end)')" "$1"
+    if [[ "$action" == enable ]]; then echo "Schedule \"$1\" is on."; else echo "Schedule \"$1\" is off (holidays?): isardvdi schedule enable $1"; fi
+}
+
+sched_list() {
+    local all names n s unit next last cur
+    if [[ "${1:-}" == --json ]]; then sched_list_json; return; fi
+    all=$(sched_json)
+    if [[ $# -gt 0 ]]; then names="$1"; else names=$(jq -r '.[].name' <<< "$all"); fi
+    if [[ -z "$names" ]]; then
+        echo "No schedules. Add one, e.g.:"
+        echo "  isardvdi schedule add aso --at \"tue 15:00\" --at \"thu 16:00\" --deployment \"win server 25\""
+        return 0
+    fi
+    # Current names and sizes of the deployments, if the server answers (else the saved names).
+    cur=$(list_deployments_json 2>/dev/null) || cur='[]'
+    jq -e 'type == "array"' >/dev/null 2>&1 <<< "$cur" || cur='[]'
+    while IFS= read -r n; do
+        s=$(jq -c --arg n "$n" '.[] | select(.name == $n)' <<< "$all")
+        unit=$(sched_unit "$n")
+        next=$(sched_systemctl show -p NextElapseUSecRealtime --value "$unit.timer" 2>/dev/null) || next=""
+        last=$(grep -F " [$n] " "$SCHED_LOG" 2>/dev/null | tail -n 1 | sed "s/ \[$n\]//") || last=""
+        jq -r --argjson cur "$cur" --arg next "$next" --arg last "$last" "$JQ_CLEAN"'
+            "\(.name | clean)\(if .enabled then "" else "   (OFF)" end)",
+            "  class:   \(.slots | join(", "))  →  desktops start \(.before) min before",
+            (.deployments[] | .id as $id | ([$cur[] | select(.id == $id)][0]) as $d
+             | "  starts:  \(($d.name // .name) | clean)\(if $d then "  (\($d.total_desktops | clean) desktops)" else "  (not found on the server)" end)"),
+            (if (.groups | length) > 0 then "  groups:  \(.groups | map(clean) | join(", ")) only" else empty end),
+            "  next:    \(if .enabled and $next != "" and $next != "n/a" then $next else "-" end)",
+            (if $last != "" then "  last:    \($last | clean)" else empty end),
+            ""' <<< "$s"
+    done <<< "$names"
+}
+
+# For programs (the tray): every schedule as saved, plus its timer's next run and its last result.
+# Works without the server: the deployments' names are the ones saved with the schedule.
+sched_list_json() {
+    local all n next last out='[]' s
+    all=$(sched_json)
+    while IFS= read -r n; do
+        [[ -n "$n" ]] || continue
+        s=$(jq -c --arg n "$n" '.[] | select(.name == $n)' <<< "$all")
+        next=$(sched_systemctl show -p NextElapseUSecRealtime --value "$(sched_unit "$n").timer" 2>/dev/null) || next=""
+        [[ "$next" != "n/a" ]] || next=""
+        last=$(grep -F " [$n] " "$SCHED_LOG" 2>/dev/null | tail -n 1 | sed "s/ \[$n\]//") || last=""
+        out=$(jq -c --argjson s "$s" --arg next "$next" --arg last "$last" "$JQ_CLEAN"'
+            . + [$s + {next: (if $s.enabled then $next else "" end), last: ($last | clean)}]' <<< "$out")
+    done < <(jq -r '.[].name' <<< "$all")
+    jq . <<< "$out"
+}
+
+sched_run() {
+    # What the timer runs (by hand it starts the desktops now). Idempotent: see above.
+    # --from-timer: skip a start that comes late (the computer was asleep or off at start time),
+    # and retry a failed one for a couple of minutes (the network may still be coming up).
+    local name="" from_timer=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --from-timer) from_timer=1 ;;
+            -*) die "Unknown flag: $1" ;;
+            *) [[ -z "$name" ]] || die "Usage: isardvdi schedule run NAME"; name="$1" ;;
+        esac
+        shift
+    done
+    [[ -n "$name" ]] || die "Usage: isardvdi schedule run NAME"
+    local s late all ids=() missing="" args=() g out="" rc=1 msg attempt
+    s=$(sched_get "$name") || die "No schedule \"$name\"."
+    # Never fall back to a Microsoft sign-in from a timer: it would log the web browser out.
+    using_apikey || die "Schedules need an API key (isardvdi apikey create --from-browser)."
+    if [[ $(jq -r '.enabled' <<< "$s") != true ]]; then
+        sched_log "$name" "skipped: the schedule is off"
+        return 0
+    fi
+    if [[ $from_timer -eq 1 ]]; then
+        late=$(sched_minutes_late "$s")
+        if (( late > 15 )); then
+            sched_log "$name" "skipped: $late min after start time (computer asleep or off?)"
+            return 0
+        fi
+    fi
+    for attempt in 1 2 3 4; do
+        rc=0 missing=""
+        # A deployment deleted on the server is left out; the others still start.
+        if all=$(list_deployments_json 2>&1) && jq -e 'type == "array"' >/dev/null 2>&1 <<< "$all"; then
+            mapfile -t ids < <(jq -r --argjson all "$all" \
+                '.deployments[].id | select(. as $i | any($all[]; .id == $i))' <<< "$s")
+            missing=$(jq -r --argjson all "$all" "$JQ_CLEAN"' [.deployments[]
+                | select(.id as $i | any($all[]; .id == $i) | not) | .name | clean] | join(", ")' <<< "$s")
+            if (( ${#ids[@]} == 0 )); then
+                rc=1 out="None of its deployments exists on the server any more."
+            else
+                args=("${ids[@]}")
+                while IFS= read -r g; do [[ -n "$g" ]] && args+=(--group "$g"); done < <(jq -r '.groups[]' <<< "$s")
+                out=$( (deployment_bulk start "${args[@]}" -y --summary) 2>&1 ) || rc=$?
+            fi
+        else
+            rc=1 out="$all"
+        fi
+        printf '%s\n' "$out" | grep -v '^SUMMARY ' || true
+        [[ $rc -ne 0 && $from_timer -eq 1 && $attempt -lt 4 ]] || break
+        sleep 30
+    done
+    [[ -z "$missing" ]] || missing=" Not on the server any more: $missing."
+    local n_failed
+    n_failed=$(printf '%s\n' "$out" | sed -n 's/^SUMMARY ok=[0-9]* failed=\([0-9]*\)$/\1/p' | tail -n 1)
+    if [[ $rc -eq 0 ]]; then
+        # The wording is for the log; the decision comes from the SUMMARY line.
+        msg=$(printf '%s\n' "$out" | grep -E '^(Start requested|Nothing to do)' | head -n 1) || msg=""
+        [[ "$msg" == "Nothing to do"* ]] && msg="nothing to do: all already running"
+        if [[ "${n_failed:-0}" != 0 || -n "$missing" ]]; then
+            sched_log "$name" "PARTIAL: ${msg:-done}$missing"
+            sched_notify "$name" "Some desktops did not start. See: isardvdi schedule list" critical
+            ntfy_push "IsardVDI: $name" "Some desktops did not start. See: isardvdi schedule list" high
+        else
+            sched_log "$name" "ok: ${msg:-done}"
+            sched_notify "$name" "${msg:-done}" normal
+        fi
+    else
+        # The log keeps the cause (server text, sanitized); the notification only text of ours.
+        sched_log "$name" "FAILED: $(sched_cause "$out")"
+        sched_notify "$name" "FAILED to start the desktops. $(sched_hint "$out")" critical
+        ntfy_push "IsardVDI: $name" "FAILED to start the desktops. $(sched_hint "$out")" high
+        exit 1
+    fi
+}
+
+sched_minutes_late() {
+    # Minutes since the most recent start time (class time minus "before") of schedule JSON $1.
+    local s="$1" now slot fire t i day hm best=99999 d
+    now=$(( ($(date +%u) - 1) * 1440 + 10#$(date +%H) * 60 + 10#$(date +%M) ))
+    while IFS= read -r slot; do
+        fire=$(slot_minus "$slot" "$(jq -r '.before' <<< "$s")")
+        day="${fire%% *}" hm="${fire##* }"
+        for i in "${!DAYS[@]}"; do [[ "${DAYS[$i]}" == "$day" ]] && break; done
+        t=$(( i * 1440 + 10#${hm%%:*} * 60 + 10#${hm##*:} ))
+        d=$(( ((now - t) % 10080 + 10080) % 10080 ))
+        (( d < best )) && best=$d
+    done < <(jq -r '.slots[]' <<< "$s")
+    echo "$best"
+}
+
+# The one line a failed run's log entry keeps: the first line of a known message of ours (the rest
+# says what to do), else the last line (where the CLI's own error ends up).
+sched_cause() {
+    local out="$1" line
+    for line in "$APIKEY_REVOKED_MSG" "The API key is in the system keyring, which can't be read now"; do
+        if [[ "$out" == *"$line"* ]]; then
+            printf '%s\n' "$out" | grep -F -m 1 "$line"
+            return
+        fi
+    done
+    printf '%s\n' "$out" | tail -n 1
+}
+
+# What a failure notification says to do: only text of ours (notifications can render markup).
+sched_hint() {
+    case "$1" in
+        *"$APIKEY_REVOKED_MSG"*)
+            echo "The portal no longer accepts the API key (a newer one was made). Copy it from the device that has it: isardvdi apikey pull, or isardvdi apikey create --from-browser here." ;;
+        *"API key rejected"*|*"API key has expired"*)
+            echo "The API key no longer works: isardvdi apikey create --from-browser" ;;
+        *"keyring, which can't be read now"*)
+            echo "The keyring holding the API key is locked: unlock it (KeePassXC)." ;;
+        *"network error"*|*"HTTP 000"*)
+            echo "No connection to the portal." ;;
+        *)  echo "See: isardvdi schedule list" ;;
+    esac
+}
+
+# ntfy_push TITLE MESSAGE [PRIORITY]. A phone push through ntfy, when $NTFY_FILE exists. Callers pass
+# only text of ours (anyone who learns the topic reads it). The topic and the token go to curl
+# through a config on a file descriptor, never argv (world-readable). curl doesn't follow
+# redirects, so they reach NTFY_URL only. Never fails the caller: the desktop notification and the
+# log still have it.
+ntfy_push() {
+    [[ -f "$NTFY_FILE" ]] || return 0
+    ( private_path "$NTFY_FILE" ) || return 0
+    local url token proto
+    url=$(sed -n 's/^NTFY_URL=//p' "$NTFY_FILE" | tail -n 1 | tr -d "\"' \r")
+    token=$(sed -n 's/^NTFY_TOKEN=//p' "$NTFY_FILE" | tail -n 1 | tr -d "\"' \r")
+    if [[ "$url" =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[A-Za-z0-9_-]{1,64}$ ]]; then
+        proto="=https"
+    elif [[ "$url" =~ ^http://(localhost|127\.0\.0\.1)(:[0-9]{1,5})?/[A-Za-z0-9_-]{1,64}$ ]]; then
+        proto="=http"
+    else
+        err "ntfy push not sent: NTFY_URL in $NTFY_FILE must be https://HOST/TOPIC (plain http only on localhost)."
+        return 0
+    fi
+    if [[ -n "$token" && ! "$token" =~ ^tk_[A-Za-z0-9]{1,64}$ ]]; then
+        err "ntfy push not sent: NTFY_TOKEN in $NTFY_FILE is not an ntfy token (tk_...)."
+        return 0
+    fi
+    printf '%s' "$2" | timeout --foreground 20 curl -sS -o /dev/null --fail --proto "$proto" --max-time 15 \
+        -K <(printf 'url = "%s"\n' "$url"; [[ -z "$token" ]] || printf 'header = "Authorization: Bearer %s"\n' "$token") \
+        -H "Title: $1" -H "Priority: ${3:-high}" -H "Tags: warning" --data-binary @- 2>/dev/null \
+        || err "ntfy push failed (no connection to the ntfy server?)."
+}
+
+# schedule test-push: what a failed class start sends, to check the phone gets it.
+sched_test_push() {
+    [[ $# -eq 0 ]] || die "Usage: isardvdi schedule test-push"
+    [[ -f "$NTFY_FILE" ]] || die "No $NTFY_FILE. Create it (mode 600) with one line, and subscribe to that topic
+in the ntfy app on your phone:
+    NTFY_URL=https://ntfy.sh/$(hostname -s)-isardvdi-$(head -c 15 /dev/urandom | base32 | tr -d = | tr 'A-Z' 'a-z')"
+    ntfy_push "IsardVDI: test" "Test from $(hostname -s): failed class starts will look like this." default
+    sched_notify test "Test: failed class starts are also pushed to your phone (ntfy)." normal
+    echo "Sent. If the phone shows nothing, check that it subscribes to the topic in $NTFY_FILE."
+}
+
+sched_log() {
+    # Keeps the last 200 runs.
+    local line tmp
+    line="$(date '+%a %F %R') [$1] $(sanitize "$2")"
+    tmp=$( { tail -n 199 "$SCHED_LOG" 2>/dev/null || true; printf '%s\n' "$line"; } )
+    printf '%s\n' "$tmp" | write_secret "$SCHED_LOG"
+}
+
+sched_notify() {
+    # A desktop notification, when there is a desktop to show it on.
+    command -v notify-send >/dev/null 2>&1 || return 0
+    [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] || return 0
+    timeout --foreground 5 notify-send -u "$3" -a isardvdi "IsardVDI: $1" "$2" 2>/dev/null || true
+}
+
+# Viewer files come from the server, and IsardVDI's defaults share local devices with the guest
+# (RDP: printers, smartcards, clipboard). The guest may be controlled by someone else (a student),
+# so these filters turn every device redirection off. stdin → stdout; $1=1 allows the clipboard.
+harden_rdp() {
+    # Only "name:type:value" lines: FreeRDP can also take command-line options (/drive:...) from
+    # the file. Then drop every redirection the server set and add our own.
+    { grep -E '^[A-Za-z][A-Za-z0-9 ]*:[isb]:' | grep -viE '^(redirect[a-z]+|[a-z]*storedirect|audiocapturemode)[[:space:]]*:' || true; }
+    printf '%s\n' redirectprinters:i:0 redirectcomports:i:0 redirectsmartcards:i:0 \
+        redirectposdevices:i:0 redirectdrives:i:0 redirectlocation:i:0 redirectwebauthn:i:0 \
+        drivestoredirect:s: devicestoredirect:s: usbdevicestoredirect:s: camerastoredirect:s: \
+        audiocapturemode:i:0 "redirectclipboard:i:$1"
+}
+
+harden_vv() {
+    # SPICE files can't control the clipboard; the caller handles it.
+    { grep -viE '^[[:space:]]*(enable-usbredir|enable-usb-autoshare|usb-filter|enable-smartcard)[[:space:]]*=' || true; } \
+        | sed '/^\[virt-viewer\]/a enable-usbredir=0\nenable-usb-autoshare=0\nenable-smartcard=0'
+}
+
+cmd_console() {
+    local no_start=0 viewer_type="file-spice" clipboard="" pos=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --no-start) no_start=1 ;;
+            --browser)  viewer_type="browser-vnc" ;;
+            --rdp)      viewer_type="file-rdpgw" ;;
+            --clipboard) clipboard=1 ;;
+            -*) die "Unknown flag: $1" ;;
+            *) pos+=("$1") ;;
+        esac
+        shift
+    done
+
+    resolve_target ${pos[@]+"${pos[@]}"} \
+        || die "Usage: isardvdi console <desktop> | <deployment> <student> [--browser|--rdp] [--clipboard] [--no-start]"
+    local id="$TARGET_ID"
+    # Someone else's desktop (a student's) is controlled by its user, who could read whatever you
+    # copy while the console is open: share the clipboard only with your own, unless asked.
+    [[ -n "$clipboard" ]] || clipboard=$TARGET_OWN
+
+    local rc=0
+    ensure_started "$no_start" 0 >/dev/null || rc=$?
+    [[ $rc -ne 124 ]] || die "Timed out after ${START_TIMEOUT} s waiting for $id to be Started"
+    [[ $rc -eq 0 ]] || exit "$rc"
+
+    if [[ "$viewer_type" == "file-rdpgw" ]]; then
+        # The RDP gateway connects to the guest's IP, which only exists on the WireGuard interface
+        # and only once the guest OS has booted and taken its address.
+        local info rc=0
+        info=$(desktop_detail_json "$id")
+        printf '%s' "$info" | jq -e '.interfaces // [] | any(.id == "wireguard")' >/dev/null \
+            || die "This desktop has no WireGuard interface, which RDP needs. Add 'Wireguard VPN' to its
+networks in the web UI (desktop → Edit → Hardware), or use the SPICE console (without --rdp)."
+        # From desktop_now: get-info has no IP for a student's desktop, its deployment's list has.
+        wait_target "$START_TIMEOUT" 1 >/dev/null || rc=$?
+        [[ $rc -ne 124 ]] || die "Timed out after ${START_TIMEOUT} s waiting for the guest IP (is the guest OS up?)"
+        [[ $rc -eq 0 ]] || exit "$rc"
+    fi
+
+    # Right after a start the viewer data can lag a few seconds behind the state.
+    local viewer attempt
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        if [[ $attempt -lt 10 ]]; then
+            viewer=$(api_get "/api/v4/item/desktop/$id/get-viewer/$viewer_type" 2>/dev/null) && break
+            sleep 2
+        else
+            viewer=$(api_get "/api/v4/item/desktop/$id/get-viewer/$viewer_type") || exit 1
+        fi
+    done
+
+    if [[ $(printf '%s' "$viewer" | jq -r '.kind') == "browser" ]]; then
+        # noVNC accepts the viewer data as ?cookie=; the websocket still authenticates with the
+        # browser's own IsardVDI session cookie, so you must be logged in to the portal there.
+        local url
+        url=$(printf '%s' "$viewer" | jq -r '
+            if (.viewer | test("[?&]cookie=")) then .viewer
+            else .viewer + "?cookie=" + (.cookie | @uri) end')
+        # xdg-open launches whatever handles the URL's scheme: accept only plain https URLs.
+        [[ "$url" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[^[:space:][:cntrl:]]*)?$ ]] \
+            || die "Refusing the viewer URL from the server (not an https URL)."
+        echo "Opening the browser viewer (you must be logged in to $URL in that browser)..." >&2
+        xdg-open "$url" >/dev/null 2>&1 &
+        return
+    fi
+
+    # File viewers: the file holds connection secrets (SPICE password; RDP gateway token and the
+    # guest's credentials), so keep it private and delete it when the viewer exits.
+    local ext dir file
+    ext=$(printf '%s' "$viewer" | jq -r '.ext')
+    case "$viewer_type:$ext" in
+        file-spice:vv|file-rdpgw:rdp) ;;
+        *) die "Unexpected viewer file type from the server: $(sanitize "$ext")" ;;
+    esac
+    dir=$(umask 077; mktemp -d "${XDG_RUNTIME_DIR:-$CONF_DIR}/isardvdi-console-XXXXXX")
+    # shellcheck disable=SC2064
+    trap "rm -rf $(printf '%q' "$dir")" EXIT   # expanded now: $dir is local, gone at exit
+    file="$dir/console.$ext"
+    # The file's settings come from the server; strip every device redirection from them.
+    printf '%s' "$viewer" | jq -r '.content' | "harden_$ext" "$clipboard" > "$file"
+    if [[ $clipboard -eq 0 ]]; then
+        echo "Clipboard sharing is off for this desktop (not yours). Use --clipboard to enable it." >&2
+    fi
+    if [[ "$viewer_type" == "file-spice" ]]; then
+        require remote-viewer
+        local vconf="${XDG_CONFIG_HOME:-$HOME/.config}"
+        if [[ $clipboard -eq 0 ]]; then
+            # remote-viewer has no flag for this, only its settings file: use a private one.
+            vconf="$dir/config"
+            mkdir -p "$vconf/virt-viewer"
+            printf '[virt-viewer]\nshare-clipboard=false\n' > "$vconf/virt-viewer/settings"
+        fi
+        echo "Opening SPICE console (close the window to return)..." >&2
+        XDG_CONFIG_HOME="$vconf" remote-viewer --spice-disable-usbredir "$file" || true
+        return
+    fi
+
+    local rdp=""
+    for rdp in xfreerdp3 sdl-freerdp3 xfreerdp sdl-freerdp ""; do
+        [[ -n "$rdp" ]] && command -v "$rdp" >/dev/null 2>&1 && break
+    done
+    if [[ -n "$rdp" ]]; then
+        # FreeRDP reads the gateway, its token and the guest credentials from the file; the
+        # flags make the window resizable and set clipboard sharing. It runs in the
+        # foreground so you can answer its certificate prompt.
+        echo "Opening RDP with $rdp (close the window to return)..." >&2
+        local clip_flag=/clipboard
+        [[ $clipboard -eq 1 ]] || clip_flag=-clipboard
+        "$rdp" "$file" +dynamic-resolution "$clip_flag" || true
+    elif command -v remmina >/dev/null 2>&1; then
+        echo "Opening RDP with remmina (close the window to return)..." >&2
+        remmina -c "$file" || true
+    else
+        die "No RDP client found. Install one with: sudo apt install freerdp3-x11"
+    fi
+}
+
+
+check_portal_token() {
+    # check_portal_token TOKEN [USER-ID]. Succeeds for a portal login token (not an API key) that
+    # is still valid, and of USER-ID if given; otherwise prints why to stderr and fails.
+    local payload exp
+    payload=$(jwt_payload "$1")
+    if [[ -z "$payload" ]]; then
+        err "That is not a token (expected a JWT: three parts separated by dots)."; return 1
+    fi
+    if ! printf '%s' "$payload" | jq -e '(.type // "login") == "login" and .session_id != "api-key"' >/dev/null; then
+        err "That is not a portal login token (an API key cannot create another API key)."; return 1
+    fi
+    exp=$(printf '%s' "$payload" | jq -r '.exp // 0')
+    if ! [[ "$exp" =~ ^[0-9]+$ && "$exp" -gt $(date +%s) ]]; then
+        err "That token has expired. Copy a fresh cookie value right before pasting."; return 1
+    fi
+    if [[ -n "${2:-}" && $(printf '%s' "$payload" | jq -r '.data.user_id // ""') != "$2" ]]; then
+        err "That token belongs to another IsardVDI user than the current API key."; return 1
+    fi
+}
+
+portal_user() { jwt_payload "$1" | jq -r "$JQ_CLEAN"' .data.name // .data.user_id // "?" | clean'; }
+
+browser_portal_token() {
+    # browser_portal_token [USER-ID [SECONDS [--allow-expired]]]. Stdout: the portal's login
+    # token, read from this computer's web browsers (lib/browser_token.py). Fails if no browser
+    # has a valid one (the portal only refreshes it while one of its tabs is open), or, without
+    # USER-ID, if several accounts are logged in (exit 3). SECONDS caps the time (keyring prompts
+    # included). --allow-expired: an expired token too, which the portal can still renew.
+    [[ -e "$BROWSER_HELPER" ]] || return 1
+    check_helper "$BROWSER_HELPER"
+    timeout --foreground "${2:-300}" python3 -I "$BROWSER_HELPER" --url "$URL" --user-id "${1:-}" ${3:+"$3"}
+}
+
+apikey_user_id() { jwt_payload "$(secret_load apikey "$APIKEY_FILE" 2>/dev/null || true)" | jq -r '.data.user_id // empty'; }
+
+read_portal_token() {
+    # Stdout: a login token copied from the web portal: from stdin if piped, else a hidden prompt.
+    local tkn
+    if [[ -t 0 ]]; then
+        err "In your web browser, logged in to $URL: click the 'IsardVDI session' bookmark"
+        err "(see the README), or DevTools (F12) → Application (Firefox: Storage) → Cookies →"
+        err "$URL and copy the value of the 'isardvdi_session' cookie (or 'authorization')."
+        read -rsp "Paste it now (input hidden): " tkn || true
+        err ""
+    else
+        read -r tkn || true
+    fi
+    tkn="${tkn//[[:space:]]/}"
+    check_portal_token "$tkn" || exit 1
+    printf '%s' "$tkn"
+}
+
+new_apikey() {
+    # new_apikey DAYS. Stdout: a new API key. Creating one needs a login token (an API key is
+    # rejected): the browser's (PORTAL_JWT, no new session) or, with _ISARDVDI_LOGIN_TOKEN=1,
+    # a SAML login's, which logs the browser out.
+    local resp key
+    resp=$(api_call PUT "/authentication/api-key" "{\"expiration_minutes\": $(($1 * 24 * 60))}") || return 1
+    key=$(printf '%s' "$resp" | jq -r '.api_key // empty')
+    [[ -n "$key" ]] || { err "Unexpected response from server: $(sanitize "$resp")"; return 1; }
+    # It is stored and sent with every request from now on: check it is really an API key.
+    if ! [[ "$key" =~ ^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$ ]] \
+            || ! jwt_payload "$key" | jq -e '.type == "external" and .session_id == "api-key"
+                                             and (.exp | type) == "number"' >/dev/null 2>&1; then
+        err "The server's answer is not a valid API key; nothing was stored."
+        return 1
+    fi
+    printf '%s' "$key"
+}
+
+store_apikey() {
+    printf '%s' "$1" | secret_save apikey "$APIKEY_FILE"
+    secret_clear token "$TOKEN_FILE"
+}
+
+apikey_auto_renew() {
+    # In the key's last RENEW_DAYS days, renew it with the portal session of this computer's
+    # browser: no sign-in, so the browser stays logged in. Tried at most once an hour, quietly:
+    # it only works while the portal is open in a browser.
+    secret_exists apikey "$APIKEY_FILE" || return 0
+    local exp uid tkn key
+    exp=$(apikey_exp)
+    [[ "$exp" =~ ^[0-9]+$ ]] && (( exp - $(date +%s) < RENEW_DAYS * 86400 )) || return 0
+    [[ -z $(find "$RENEW_STAMP" -mmin -60 2>/dev/null) ]] || return 0
+    : | write_secret "$RENEW_STAMP"
+    load_config
+    uid=$(apikey_user_id)
+    [[ -n "$uid" ]] || return 0
+    tkn=$(browser_portal_token "$uid" 30 2>/dev/null) || return 0
+    check_portal_token "$tkn" "$uid" 2>/dev/null || return 0
+    PORTAL_JWT="$tkn"
+    key=$(new_apikey "$KEY_DAYS" 2>/dev/null) || { unset PORTAL_JWT; return 0; }
+    unset PORTAL_JWT
+    store_apikey "$key"
+    err "Renewed the API key from your browser's portal session; valid until $(fmt_epoch "$(jwt_exp "$key")")."
+}
+
+apikey_expiry_warning() {
+    # Shown only when automatic renewal keeps failing (an expired key is reported by get_jwt).
+    secret_exists apikey "$APIKEY_FILE" || return 0
+    local exp
+    exp=$(apikey_exp)
+    [[ "$exp" =~ ^[0-9]+$ ]] || return 0
+    if (( exp > $(date +%s) && exp - $(date +%s) < WARN_DAYS * 86400 )); then
+        err "Note: the API key expires on $(fmt_epoch "$exp"). It renews itself while the portal is"
+        err "open in your web browser; or run: isardvdi apikey create --from-browser"
+    fi
+}
+
+cmd_apikey() {
+    local sub="${1:-status}"
+    [[ $# -gt 0 ]] && shift
+    case "$sub" in
+        create)
+            local days=$KEY_DAYS from_browser=0 key tkn
+            while [[ $# -gt 0 ]]; do
+                case "$1" in
+                    --days) [[ $# -ge 2 ]] || die "--days needs a number"; days="$2"; shift 2 ;;
+                    --from-browser) from_browser=1; shift ;;
+                    *) die "Usage: isardvdi apikey create [--from-browser] [--days N]" ;;
+                esac
+            done
+            [[ "$days" =~ ^[0-9]+$ && "$days" -ge 1 && "$days" -le 365 ]] \
+                || die "--days must be 1-365 (the server maximum is one year)"
+            if [[ $from_browser -eq 1 ]]; then
+                load_config
+                # Replacing a key: only a session of the same account will do.
+                local uid="" rc=0 answer
+                uid=$(apikey_user_id)
+                if [[ ! -t 0 ]]; then
+                    tkn=$(read_portal_token) || exit 1          # piped in: use exactly that
+                    check_portal_token "$tkn" "$uid" || exit 1
+                elif tkn=$(browser_portal_token "$uid" 2>/dev/null) && check_portal_token "$tkn" "$uid"; then
+                    err "Found the portal session of your web browser: $(portal_user "$tkn")."
+                    if [[ -z "$uid" ]]; then
+                        # A first key: make sure the browser isn't logged in as someone else.
+                        read -rp "Create an API key for this account? [y/N] " answer
+                        [[ "$answer" =~ ^[YySs] ]] || die "Cancelled. Log in to the portal with your own account and retry."
+                    fi
+                else
+                    rc=$?
+                    if [[ $rc -eq 3 ]]; then
+                        err "Several IsardVDI accounts are logged in in this computer's browsers."
+                    else
+                        err "No open portal session${uid:+ of the current key account} found in the browsers of this computer."
+                    fi
+                    tkn=$(read_portal_token) || exit 1
+                    check_portal_token "$tkn" "$uid" || exit 1
+                    err "Token for: $(portal_user "$tkn")"
+                fi
+                PORTAL_JWT="$tkn"
+                key=$(new_apikey "$days") || exit 1
+                unset PORTAL_JWT
+            else
+                key=$(_ISARDVDI_LOGIN_TOKEN=1 new_apikey "$days") || exit 1
+            fi
+            store_apikey "$key"
+            echo "API key saved in $(secret_where apikey "$APIKEY_FILE"); valid until $(fmt_epoch "$(jwt_exp "$key")")."
+            echo "The CLI no longer signs in, so it won't log your browser out. In its last"
+            echo "$RENEW_DAYS days it renews itself whenever the portal is open in your browser."
+            echo "The portal keeps one key per account: any older key, on your other devices too, no longer"
+            echo "works. Give them this one: 'isardvdi apikey pull' on the other computer, 'isardvdi apikey qr'"
+            echo "for the phone app. Don't create a key there: that would stop this one."
+            ;;
+        status)
+            load_config
+            if ! secret_exists apikey "$APIKEY_FILE"; then
+                echo "No API key: using SAML login sessions (each one logs your browser out)."
+                echo "Create one with: isardvdi apikey create --from-browser"
+                return
+            fi
+            local server
+            echo "Local key:  in $(secret_where apikey "$APIKEY_FILE"), expires $(fmt_epoch "$(apikey_exp)")"
+            server=$(api_get "/api/v4/item/user/get-api-key") || exit 1
+            if [[ $(printf '%s' "$server" | jq -r '.exists') == "true" ]]; then
+                echo "Server key: expires $(fmt_epoch "$(printf '%s' "$server" | jq -r '.expires')")"
+            else
+                echo "Server key: none on record"
+            fi
+            ;;
+        print)
+            # For scripts that call the API themselves: ISARD_KEY=$(isardvdi apikey print)
+            secret_exists apikey "$APIKEY_FILE" || die "No API key on this computer."
+            [[ ! -t 1 ]] || die "Refusing to print the key on the terminal; use it as \$(isardvdi apikey print)."
+            secret_load apikey "$APIKEY_FILE" || die "The keyring can't be read now (locked, or no desktop session)."
+            ;;
+        qr)
+            # The key as a QR code for the mIsardVDI phone app (its "Scan QR code" button), so
+            # nobody has to type or paste 500+ characters. Drawn on the terminal's alternate
+            # screen and wiped on Enter, so it stays in no scrollback; in a window if the terminal
+            # is too small. Never in a file, never on a command line.
+            [[ $# -eq 0 || "$1" == "--window" ]] || die "Usage: isardvdi apikey qr [--window]"
+            secret_exists apikey "$APIKEY_FILE" || die "No API key on this computer. Create one with: isardvdi apikey create --from-browser"
+            command -v qrencode >/dev/null 2>&1 || die "Needs qrencode. Install with: sudo apt install qrencode"
+            [[ -t 0 && -t 1 ]] || die "'apikey qr' shows the key on the screen; run it in a terminal."
+            apikey_expired && die "The API key has expired. Create a new one with: isardvdi apikey create --from-browser"
+            local key code cols rows width height
+            key=$(secret_load apikey "$APIKEY_FILE") || die "The keyring can't be read now (locked, or no desktop session)."
+            echo "Anyone who sees or photographs this QR code has your API key until $(fmt_epoch "$(apikey_exp)")"
+            echo "(it can't really be revoked). Don't show it on a projector or a shared screen."
+            read -rp "Show it now? [y/N] " code
+            [[ "$code" =~ ^[yYsS] ]] || { echo "Not shown."; return; }
+            code=$(printf '%s' "$key" | qrencode -t ANSIUTF8 -m 2 -l L) || die "qrencode failed."
+            # Here-strings, not pipes into head: an early-closing reader kills printf (pipefail).
+            width=$(sed 's/\x1b\[[0-9;]*m//g' <<< "${code%%$'\n'*}" | wc -m)
+            height=$(wc -l <<< "$code")
+            cols=$(tput cols 2>/dev/null || echo 80); rows=$(tput lines 2>/dev/null || echo 24)
+            if [[ "${1:-}" == "--window" ]] || (( width - 1 > cols || height + 2 > rows )); then
+                code=""
+                if [[ -e "$QR_HELPER" ]] && check_helper "$QR_HELPER" \
+                   && printf '%s' "$key" | qrencode -t PNG -s 8 -m 4 -l L -o - \
+                        | python3 -I "$QR_HELPER" --caption "Scan with mIsardVDI (Scan QR code), then press any key here"; then
+                    unset key
+                    echo "Closed."
+                    return
+                fi
+                unset key
+                [[ "${1:-}" == "--window" ]] && die "Can't open a window here (no desktop, or no PyQt6/PySide6/PyQt5)."
+                die "The terminal is too small for the QR code: it needs $((width - 1))x$((height + 2)), it is ${cols}x${rows}.
+Maximise it or make the font smaller (Ctrl+-), then run it again."
+            fi
+            unset key
+            # Alternate screen: what is drawn there is gone from the terminal once it is left.
+            trap 'tput rmcup 2>/dev/null; exit 130' INT TERM
+            tput smcup 2>/dev/null; tput clear 2>/dev/null
+            printf '%s\n' "$code"
+            code=""
+            read -rsp "Scan it with mIsardVDI (Scan QR code), then press Enter. " _
+            tput rmcup 2>/dev/null
+            trap - INT TERM
+            echo "QR code wiped from the screen."
+            ;;
+        pull)
+            # The same key as the other computer: IsardVDI keeps one key per account, so a key
+            # created here would stop the other's. Over the SSH link of 'web link'.
+            local from="" peer key payload exp mine
+            while [[ $# -gt 0 ]]; do
+                case "$1" in
+                    --from) [[ $# -ge 2 ]] || die "--from needs [USER@]HOST"; from="$2"; shift 2 ;;
+                    *) die "Usage: isardvdi apikey pull [--from [USER@]HOST]" ;;
+                esac
+            done
+            load_config
+            peer=$(web_peer "$from")
+            [[ -n "$peer" ]] || die "No other computer yet. Once: isardvdi web link [USER@]HOST [--cloudflare]"
+            key=$(peer_ssh "$peer" "apikey print" </dev/null) || die "Couldn't get the API key from $peer (see above)."
+            key="${key//[[:space:]]/}"
+            payload=$(jwt_payload "$key")
+            jq -e '.session_id == "api-key"' >/dev/null 2>&1 <<< "$payload" \
+                || die "What $peer sent isn't an IsardVDI API key; nothing was changed."
+            exp=$(jwt_exp "$key")
+            [[ "$exp" =~ ^[0-9]+$ ]] && (( exp > $(date +%s) )) || die "The API key on $peer has expired; nothing was changed."
+            mine=$(apikey_user_id)
+            if [[ -n "$mine" && $(jq -r '.data.user_id // ""' <<< "$payload") != "$mine" ]]; then
+                die "The API key on $peer belongs to another IsardVDI account than this computer's; nothing was changed."
+            fi
+            store_apikey "$key"
+            unset key
+            echo "API key copied from $peer, in $(secret_where apikey "$APIKEY_FILE"). Valid until $(fmt_epoch "$exp")."
+            ;;
+        revoke|delete)
+            secret_exists apikey "$APIKEY_FILE" || die "No API key on this computer."
+            local server_ok=1
+            if apikey_expired; then
+                server_ok=2   # the server's record has expired too, and the key can't authenticate
+            else
+                # Subshell: api_call dies on a rejected key, which must not skip the local delete.
+                ( api_call DELETE "/api/v4/item/user/expire-api-key" >/dev/null ) || server_ok=0
+            fi
+            secret_clear apikey "$APIKEY_FILE"
+            if [[ $server_ok -eq 1 ]]; then
+                echo "Deleted the API key and the server's record of it. Back to SAML login sessions."
+            elif [[ $server_ok -eq 2 ]]; then
+                echo "Deleted the expired API key. Back to SAML login sessions."
+            else
+                echo "Deleted the API key, but the server's record could not be removed (see above)."
+            fi
+            echo "Note: IsardVDI does not check keys against that record, so a copy of the key"
+            echo "keeps working until it expires."
+            ;;
+        *) die "Usage: isardvdi apikey [create [--from-browser] [--days N] | status | print | qr [--window] | revoke | pull]" ;;
+    esac
+}
+
+wait_media() {
+    # $1=id, $2=timeout-seconds. Returns 0 once the server has the whole file. Like the other
+    # waits: real seconds, only temporary errors retried, server text cleaned before printing.
+    local id="$1" timeout="$2" start=$SECONDS shown=-30 all m state pct last=""
+    while (( SECONDS - start < timeout )); do
+        all=$(poll media_json) || exit $?
+        m=$(jq --arg id "$id" '.[] | select(.id == $id)' <<< "${all:-[]}" 2>/dev/null || true)
+        state=$(desktop_state "$m")
+        pct=$(jq -r '.progress.received_percent // 0 | if type == "number" then floor else 0 end' <<< "${m:-null}" 2>/dev/null || echo 0)
+        case "$state" in
+            Downloaded) return 0 ;;
+            *Fail*|*Error*|Deleted) err "Media $id ended in state $state"; return 1 ;;
+        esac
+        if [[ "$state/$pct" != "$last" ]] || (( SECONDS - start - shown >= 30 )); then
+            printf '  [%4ds/%ds] state=%s %s%%\n' "$((SECONDS - start))" "$timeout" "$state" "$pct" >&2
+            last="$state/$pct" shown=$((SECONDS - start))
+        fi
+        sleep 5
+    done
+    err "Timed out after $timeout s; the download goes on server-side. Check: isardvdi media status $id"
+    return 1
+}
+
+cmd_media() {
+    local sub="${1:-}"
+    [[ $# -gt 0 ]] && shift
+    case "$sub" in
+        list|ls)
+            media_json | jq -r "$JQ_CLEAN"'
+                (["NAME","KIND","STATUS","SOURCE","ID"]),
+                (.[] | [.name, .kind, (.status + (if .status == "Downloading"
+                        then " \(.progress.received_percent // 0)%" else "" end)), .source, .id] | map(clean))
+                | @tsv' | column -t -s$'\t'
+            ;;
+        status)
+            [[ $# -ge 1 ]] || die "Usage: isardvdi media status <name|id>"
+            local id
+            id=$(find_media "$1")
+            media_json | jq --arg id "$id" '.[] | select(.id == $id)'
+            ;;
+        add)
+            # The server downloads the file itself: IsardVDI has no upload endpoint.
+            local kind=iso wait=1 name="" url="" body id
+            while [[ $# -gt 0 ]]; do
+                case "$1" in
+                    --kind) [[ $# -ge 2 ]] || die "--kind needs iso|floppy"; kind="$2"; shift 2 ;;
+                    --no-wait) wait=0; shift ;;
+                    -*) die "Unknown flag: $1" ;;
+                    *) if [[ -z "$name" ]]; then name="$1"; elif [[ -z "$url" ]]; then url="$1"
+                       else die "Too many arguments"; fi; shift ;;
+                esac
+            done
+            [[ -n "$url" ]] || die "Usage: isardvdi media add <name> <https-url> [--kind iso|floppy] [--no-wait]"
+            check_name "$name"
+            [[ "$url" == https://* ]] || die "The URL must be https:// (IsardVDI rejects anything else)"
+            [[ "$kind" == iso || "$kind" == floppy ]] || die "--kind must be iso or floppy"
+            body=$(api_call POST "/api/v4/item/media" "$(jq -nc --arg n "$name" --arg u "$url" --arg k "$kind" \
+                '{name: $n, description: "", kind: $k, url: $u, hypervisors_pools: ["default"],
+                  allowed: {users: false, groups: false}}')")
+            id=$(sanitize "$(printf '%s' "$body" | jq -r '.id // empty' 2>/dev/null || true)")
+            # No id in the response: only an exact name among your own media is trusted.
+            [[ -n "$id" ]] || id=$(media_json | jq -r --arg n "$name" "$JQ_CLEAN"'
+                [.[] | select(.source == "mine" and .name == $n)] | if length == 1 then .[0].id | clean else empty end')
+            [[ -n "$id" ]] || die "Media created, but its id is unknown; find it with: isardvdi media list"
+            echo "Media $id created; the server is downloading it."
+            if [[ $wait -eq 1 ]]; then
+                wait_media "$id" "$MEDIA_TIMEOUT" || exit 1
+                echo "Downloaded: $id"
+            fi
+            ;;
+        desktop)
+            # New desktop booting from a media, e.g. to install an OS. SATA by default: Windows Setup
+            # has no virtio driver and would find no disk.
+            local media="" name="" os="" memory=4 vcpus=2 disk=40 bus=sata boot=iso nets="default" m id body
+            while [[ $# -gt 0 ]]; do
+                case "$1" in
+                    --os|--memory|--vcpus|--disk|--bus|--boot|--net)
+                        [[ $# -ge 2 ]] || die "$1 needs a value"
+                        case "$1" in
+                            --os) os="$2" ;; --memory) memory="$2" ;; --vcpus) vcpus="$2" ;;
+                            --disk) disk="$2" ;; --bus) bus="$2" ;; --boot) boot="$2" ;; --net) nets="$2" ;;
+                        esac
+                        shift 2 ;;
+                    -*) die "Unknown flag: $1" ;;
+                    *) if [[ -z "$media" ]]; then media="$1"; elif [[ -z "$name" ]]; then name="$1"
+                       else die "Too many arguments"; fi; shift ;;
+                esac
+            done
+            [[ -n "$name" && -n "$os" ]] || die "Usage: isardvdi media desktop <media> <desktop-name> --os <id> [options]
+See 'isardvdi media installs' for --os ids."
+            check_name "$name"
+            [[ "$memory" =~ ^[0-9]{1,4}$ && "$vcpus" =~ ^[0-9]{1,3}$ && "$disk" =~ ^[0-9]{1,5}$ ]] \
+                || die "--memory, --vcpus and --disk take whole numbers (GB, count, GB)."
+            id=$(find_media "$media")
+            m=$(media_json | jq --arg id "$id" '.[] | select(.id == $id)')
+            [[ $(printf '%s' "$m" | jq -r .status) == Downloaded ]] || die "Media $id is not Downloaded yet"
+            body=$(api_call POST "/api/v4/item/desktop/from-media" "$(jq -nc \
+                --arg mid "$id" --arg kind "$(printf '%s' "$m" | jq -r .kind)" --arg os "$os" --arg n "$name" \
+                --argjson mem "$memory" --argjson cpu "$vcpus" --argjson disk "$disk" \
+                --arg bus "$bus" --arg boot "$boot" --arg nets "$nets" \
+                '{media_id: $mid, kind: $kind, os_template: $os, name: $n, description: "",
+                  guest_properties: {credentials: {username: "", password: ""}, fullscreen: false,
+                      viewers: {browser_vnc: {options: null}, file_spice: {options: null}}},
+                  hardware: {boot_order: [$boot], disk_bus: $bus, disk_size: $disk,
+                      interfaces: ($nets | split(",")), memory: $mem, vcpus: $cpu,
+                      videos: ["default"], reservables: {vgpus: ["None"]}}}')")
+            id=$(sanitize "$(printf '%s' "$body" | jq -r '.id // empty' 2>/dev/null || true)")
+            echo "Desktop \"$name\" created${id:+: $id}. It boots from the media; nothing was started."
+            ;;
+        installs)
+            # OS profiles for 'media desktop --os' (libosinfo ids such as win11, ubuntu24.04).
+            api_get "/api/v4/items/media/installs" | jq -r "$JQ_CLEAN"'
+                (["ID","NAME"]), (.installs[] | [.id, .name] | map(clean)) | @tsv' | column -t -s$'\t' \
+                | { if [[ $# -ge 1 ]]; then grep -iE "^ID|$1" || true; else cat; fi; }
+            ;;
+        *) die "Usage: isardvdi media list|status|add|desktop|installs (see: isardvdi help)" ;;
+    esac
+}
+
+cmd_template() {
+    local sub="${1:-}"
+    [[ $# -gt 0 ]] && shift
+    case "$sub" in
+        list|ls)
+            templates_json | jq -r "$JQ_CLEAN"'
+                (["NAME","ENABLED","STATUS","ID"]),
+                (.[] | [.name, (.enabled | tostring), .status, .id] | map(clean))
+                | @tsv' | column -t -s$'\t'
+            ;;
+        create)
+            # The template copies the desktop's disk as it is now, so for an install exercise make it
+            # from a desktop that was never installed into. The desktop must be stopped.
+            local desktop="" name="" enabled=true groups=() gids=() g id d state body
+            while [[ $# -gt 0 ]]; do
+                case "$1" in
+                    --group) [[ $# -ge 2 ]] || die "--group needs a name or id"; groups+=("$2"); shift 2 ;;
+                    --disabled) enabled=false; shift ;;
+                    -*) die "Unknown flag: $1" ;;
+                    *) if [[ -z "$desktop" ]]; then desktop="$1"; elif [[ -z "$name" ]]; then name="$1"
+                       else die "Too many arguments"; fi; shift ;;
+                esac
+            done
+            [[ -n "$name" ]] || die "Usage: isardvdi template create <desktop> <template-name> [--group G]... [--disabled]"
+            check_name "$name"
+            id=$(find_desktop "$desktop")
+            d=$(desktop_from_list "$id")
+            state=$(desktop_state "$d")
+            [[ "$state" == Stopped ]] || die "Desktop must be Stopped (it is $state): isardvdi stop $id"
+            for g in "${groups[@]}"; do
+                g=$(find_group "$g") || exit 1   # explicit: an array append doesn't stop on errors
+                gids+=("$g")
+            done
+            body=$(api_call POST "/api/v4/item/template" "$(jq -nc --arg d "$id" --arg n "$name" \
+                --argjson en "$enabled" --args '{desktop_id: $d, name: $n, description: "", enabled: $en,
+                    allowed: {users: false, groups: (if $ARGS.positional == [] then false else $ARGS.positional end)}}' \
+                "${gids[@]}")")
+            id=$(sanitize "$(printf '%s' "$body" | jq -r '.id // empty' 2>/dev/null || true)")
+            echo "Template \"$name\" requested${id:+: $id}${gids[*]:+, shared with ${#gids[@]} group(s)}."
+            echo "The server copies the disk now; check progress with: isardvdi template list"
+            ;;
+        *) die "Usage: isardvdi template list|create (see: isardvdi help)" ;;
+    esac
+}
+
+cmd_forget() {
+    # Remove every secret this tool keeps on this computer, e.g. before leaving a shared one.
+    # Only wg-quick's tunnel needs the file to come down (NetworkManager keeps its own copy).
+    vpn_state
+    if [[ -f "$VPN_FILE" && -n "$VPN_DEV" && "$VPN_BY" == wg-quick ]]; then
+        die "The VPN tunnel is up and needs $VPN_FILE to come down. First run: isardvdi vpn down"
+    fi
+    ! secret_exists apikey "$APIKEY_FILE" || cmd_apikey revoke
+    secret_clear token "$TOKEN_FILE"
+    rm -f "$VPN_FILE" "$RENEW_STAMP" "$WEB_SESSION_FILE"
+    rm -rf "$PROFILE_DIR"
+    echo "Removed the cached token, the VPN config and the saved Microsoft sign-in."
+    echo "Kept $CONF_FILE (URL and account name only)."
+}
+
+# ---- Updating this program ---------------------------------------------------------------
+
+self_path() { readlink -f "$0" 2>/dev/null || printf '%s' "$0"; }
+
+self_git_dir() {
+    # Stdout: the git clone this program runs from (it updates with git pull); fails if none.
+    command -v git >/dev/null 2>&1 || return 1
+    git -C "$(dirname "$(self_path)")" rev-parse --show-toplevel 2>/dev/null
+}
+
+installed_commit() {
+    # Stdout: the commit this program is (from install.sh's record); fails if unknown.
+    local c
+    c=$(cat "$INSTALLED_COMMIT_FILE" 2>/dev/null) || return 1
+    [[ "$c" =~ ^[0-9a-f]{40}$ ]] || return 1
+    printf '%s' "$c"
+}
+
+latest_commit() {
+    # latest_commit [SECONDS]. Stdout: the newest commit on GitHub's main branch.
+    local sha
+    sha=$(curl -fsS --max-time "${1:-15}" -H 'Accept: application/vnd.github.sha' \
+        "https://api.github.com/repos/$GITHUB_REPO/commits/main" 2>/dev/null) || return 1
+    [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || return 1
+    printf '%s' "$sha"
+}
+
+whats_new() {
+    # whats_new OLD NEW: the subject of each commit in between, newest last (at most 20).
+    local list
+    [[ -n "$1" ]] || return 0
+    list=$(curl -fsS --max-time 15 "https://api.github.com/repos/$GITHUB_REPO/compare/$1...$2" 2>/dev/null \
+        | jq -r "$JQ_CLEAN"'.commits // [] | .[-20:][] | .commit.message | split("\n")[0] | clean' 2>/dev/null) || return 0
+    [[ -n "$list" ]] || return 0
+    echo "What's new:"
+    printf '%s\n' "$list" | sed 's/^/  - /'
+}
+
+cmd_version() {
+    local top c
+    if top=$(self_git_dir); then
+        echo "isardvdi $(git -C "$top" rev-parse --short HEAD 2>/dev/null) (git clone: $top)"
+    elif c=$(installed_commit); then
+        echo "isardvdi ${c:0:7}"
+    else
+        echo "isardvdi (version not recorded: 'isardvdi update' installs the latest and records it)"
+    fi
+}
+
+cmd_update() {
+    # Installs the newest version from GitHub: in a git clone with git pull, else by running
+    # that version's install.sh, pinned to its commit, over this installation.
+    local check=0 top cur="" new tmp behind
+    case "${1:-}" in --check) check=1 ;; "") ;; *) die "Usage: isardvdi update [--check]" ;; esac
+    if top=$(self_git_dir); then
+        git -C "$top" fetch -q || die "git fetch failed in $top."
+        behind=$(git -C "$top" rev-list --count 'HEAD..@{u}' 2>/dev/null) || die "$top has no upstream branch: update it with git."
+        if [[ "$behind" == 0 ]]; then echo "isardvdi is up to date ($(git -C "$top" rev-parse --short HEAD))."; return 0; fi
+        echo "$behind newer commit(s) on $(git -C "$top" rev-parse --abbrev-ref '@{u}'):"
+        sanitize "$(git -C "$top" log --format='  - %s' 'HEAD..@{u}')"; echo
+        [[ $check -eq 0 ]] || { echo "Update with: isardvdi update"; return 0; }
+        git -C "$top" pull -q --ff-only || die "git pull failed in $top: update it there."
+        echo "Updated to $(git -C "$top" rev-parse --short HEAD)."
+        exit 0   # this file was replaced: read no more of it
+    fi
+    cur=$(installed_commit) || cur=""
+    new=$(latest_commit) || die "Couldn't ask GitHub for the latest version (no network?)."
+    if [[ "$cur" == "$new" ]]; then echo "isardvdi is up to date (${new:0:7})."; return 0; fi
+    if [[ -n "$cur" ]]; then echo "A newer isardvdi is available: ${cur:0:7} -> ${new:0:7}"
+    else echo "The latest isardvdi is ${new:0:7} (this one's version wasn't recorded)."; fi
+    whats_new "$cur" "$new"
+    [[ $check -eq 0 ]] || { echo "Update with: isardvdi update"; return 0; }
+    tmp=$(mktemp -d)
+    curl -fsSL --max-time 60 -o "$tmp/install.sh" "https://raw.githubusercontent.com/$GITHUB_REPO/$new/install.sh" \
+        || { rm -rf "$tmp"; die "Couldn't download the installer."; }
+    # Over this installation: this program's folder, and its helpers' (the installer records the commit).
+    ISARDVDI_REF="$new" BIN_DIR="$(dirname "$(self_path)")" DATA_DIR="$(dirname "$HELPER")" ISARDVDI_UPDATING=1 \
+        sh "$tmp/install.sh" || { rm -rf "$tmp"; die "The update failed; the installed version is unchanged or partly updated: run 'isardvdi update' again."; }
+    rm -rf "$tmp"
+    echo "Updated to ${new:0:7}."
+    exit 0   # this file was replaced: read no more of it
+}
+
+stderr_is_terminal() { [[ -t 2 ]]; }
+
+update_notice() {
+    # Once a day, in a terminal: say when GitHub has a newer version. Never installs anything.
+    stderr_is_terminal && [[ "${ISARDVDI_UPDATE_CHECK:-1}" != 0 ]] || return 0
+    [[ -z $(find "$UPDATE_STAMP" -mmin -1440 2>/dev/null) ]] || return 0
+    : > "$UPDATE_STAMP" 2>/dev/null || return 0
+    ! self_git_dir >/dev/null || return 0   # a clone: git says it
+    local cur new
+    cur=$(installed_commit) || cur=""
+    new=$(latest_commit 3) || return 0
+    [[ "$new" == "$cur" ]] || err "A newer isardvdi is available: run 'isardvdi update'."
+    return 0
+}
+
+cmd_help() {
+    cat <<EOF
+isardvdi - CLI for managing IsardVDI virtual desktops via the REST API
+
+USAGE
+    isardvdi <command> [arguments]
+
+COMMANDS
+    init                            Interactive setup: URL, corporate account, default SSH
+                                    user. Opens a browser for the SAML (Microsoft) sign-in.
+                                    No password is stored.
+    login                           Interactive browser sign-in (when the silent refresh
+                                    stops working, e.g. Microsoft asks for the password).
+                                    Refused while an API key is in use.
+    list                            List your desktops (name, state, IP, id).
+    list --cached-json              Read JSON with an existing session, without signing in.
+    status <desktop>                Show one desktop's details as JSON.
+    start  <desktop>                Start a desktop and wait until it reaches state
+                                    "Started" with an IP (a student's: "Started" only).
+                                    See ISARDVDI_START_TIMEOUT.
+    stop   [--force] <desktop>      Stop a desktop. --force re-issues stop after 0.5 s.
+    rename <name|id> <new-name> [--restart]
+                                    Rename a desktop (4-50 letters, digits, spaces, . _ -).
+                                    IsardVDI only edits a stopped desktop: --restart stops a
+                                    running one, renames it and starts it again.
+    extend <desktop>                Postpone a started desktop's automatic shutdown and
+                                    print the new time (as the portal's "extend" button).
+    viewer <name|id> [FILE.vv]      Save the SPICE connection file of a started desktop
+                                    (mode 600, one-time password inside) and print its
+                                    path. Open it with remote-viewer (virt-viewer).
+    ssh    <desktop> [-l USER] [--bastion] [--no-start] [-- SSH-ARGS...]
+                                    SSH into a (running) desktop. If it isn't
+                                    running, it's auto-started first (suppress with
+                                    --no-start). Your own desktops are reached over
+                                    the VPN; SSH user resolution order:
+                                      1. -l flag
+                                      2. SSH_USER from config / environment
+                                      3. fallback "isard"
+                                    A student's desktop is reached through the bastion
+                                    (the VPN only reaches yours), as is yours with
+                                    --bastion: it logs in as the user stored in the
+                                    desktop's settings, so -l doesn't apply.
+                                    Anything after -- is forwarded to ssh (a remote
+                                    command too: isardvdi ssh hermes -- uptime).
+    tunnel <desktop> PORT-SPEC... [-l USER] [--bastion] [--no-start]
+                                    Forward ports of a desktop to this computer's
+                                    localhost (only), over the same ssh as 'ssh' (VPN,
+                                    or the bastion), until Ctrl+C. PORT-SPEC: PORT,
+                                    LOCAL:PORT, or LOCAL:HOST:PORT with HOST as the
+                                    desktop sees it. E.g. PostgreSQL on athena for
+                                    pgAdmin: isardvdi tunnel athena 15432:5432
+    vpn status [--json]             Is the tunnel up, and who runs it (wg-quick, or a
+                                    NetworkManager connection made from the same config).
+    vpn up | vpn down               Bring the tunnel up or down: NetworkManager's through
+                                    nmcli, else wg-quick on the saved config, checked again
+                                    first, as root (sudo in a terminal, else the desktop's
+                                    password prompt). Up downloads the config if needed.
+    vpn config [--apply]            Download the WireGuard config (same keys) to
+                                    ~/.config/isardvdi-cli/isard-vpn.conf (also: vpn-config).
+                                    --apply restarts a wg-quick tunnel when it changed.
+    vpn reload                      Rotate keys server-side, refresh the config and
+                                    restart the tunnel (also: vpn-reload). Refused for a
+                                    NetworkManager tunnel: new keys would stop it.
+    deployments                     List the deployments you own or co-own.
+    students <deployment>           List a deployment's desktops: student, group, state,
+                                    IP, desktop id.
+    deployment start|stop|extend <deployment>... [--group NAME]... [-y]
+               [--wait] [--force]   Start, stop, or postpone the auto-shutdown of every
+                                    desktop of the deployments (a whole class at once).
+                                    Each <deployment> picks every deployment whose name
+                                    contains it ("ASIX2" picks all of ASIX2's), and
+                                    --group keeps only the students whose group contains
+                                    NAME (repeatable). Lists what it will do and asks
+                                    first (-y: don't ask). --wait: wait until all are
+                                    Started / Stopped. --force (stop): stop at once,
+                                    without a clean shutdown of the guest (with --group,
+                                    as 'stop --force': the stop is sent twice).
+    bastion status <deployment> [<student>] | --desktop <desktop>
+                                    Whether SSH through the bastion is on.
+    bastion on|off <deployment>... [--port N] | --desktop <desktop> [--port N]
+                                    Switch SSH through the bastion on or off for every
+                                    desktop of a deployment, or for one of your own
+                                    desktops. --port: the desktop's SSH port (22).
+                                    The bastion (bastion.<portal>, port 443) is open to
+                                    the internet: it lets in the key in your profile
+                                    (and each student's own key into their desktop),
+                                    then logs in with the desktop's stored password.
+    bastion key [PUBLIC-KEY-FILE]   Show, or set, the SSH public key in your portal
+                                    profile: the one the bastion lets in.
+    web pull [--from [USER@]HOST] [--print]
+                                    Use one web session on both of your computers, so
+                                    signing in on one doesn't log the other out. Gets the
+                                    session of the other computer's browser over SSH (HOST
+                                    is remembered; a Host of ~/.ssh/config works), or the
+                                    one 'web push' sent here; renews it, checks it's your
+                                    account, and puts it on the clipboard for 60 s, out of
+                                    clipboard history. Then the 'IsardVDI session' browser
+                                    extension installs it (one click) and empties the
+                                    clipboard.
+    web push [--to [USER@]HOST]     Send this computer's web session to the other one
+                                    (from this browser, or pasted: the extension's "Copy"
+                                    button copies it); 'web pull' there installs it.
+    web link [USER@]HOST [--cloudflare]
+                                    Set up the other computer once: an SSH entry for it
+                                    (--cloudflare: through Cloudflare Access, with
+                                    cloudflared, or cloudflared.exe on WSL), remembered for
+                                    web pull/push, and a test connection.
+    web extension [DIR]             Write the 'IsardVDI session' browser extension (Vivaldi,
+                                    Chrome, Edge) for this portal, to load once with
+                                    'Load unpacked'. On WSL: into your Windows home.
+    web keepalive                   Renew the portal session of this computer's web
+                                    browser, so the portal doesn't ask you to sign in
+                                    again after a while (up to the portal's maximum
+                                    session time, never beyond). The tray can run it
+                                    every few minutes. Exit status: 3 no session in the
+                                    browser, 4 the session has ended, 75 no answer.
+    schedule [list] [--json]        Your class schedules: when, what they start, next and
+                                    last run. --json: the same for programs (the tray).
+    schedule add NAME --at "DAY HH:MM"... --deployment D... [--group G]... [--before MIN]
+                                    Start the deployments' desktops MIN minutes (default 2)
+                                    before each class, by a systemd user timer on this
+                                    computer (it must be on, with you logged in). DAY: mon..
+                                    sun or dl dt dc dj dv ds dg, several as "tue,thu 15:00".
+                                    Needs an API key. Only Stopped or Failed desktops are
+                                    started, so running it from two computers is harmless.
+                                    A start more than 15 min late (computer asleep) is
+                                    skipped; a failed one is retried for ~2 min.
+                                    Results: notification + 'schedule list'.
+    schedule edit NAME [--at ...]... [--deployment ...]... [--group ...]... [--no-group]
+                  [--before MIN] [--rename NEW]
+                                    Change a schedule; a repeated option replaces them all.
+    schedule enable|disable NAME    Switch a schedule on or off (holidays) without losing it.
+    schedule remove NAME            Delete a schedule and its timer.
+    schedule run NAME               Start its desktops now (what the timer runs).
+    schedule test-push              Send a test push to your phone. A failed (or partial) class
+                                    start is pushed through ntfy when ~/.config/isardvdi-cli/
+                                    ntfy.conf has NTFY_URL=https://ntfy.sh/<secret topic>.
+    console <desktop> | <deployment> <student> [--browser|--rdp] [--clipboard] [--no-start]
+                                    Open a desktop's console, auto-starting it if needed.
+                                    Works for your students' desktops too. Default:
+                                    SPICE in remote-viewer (virt-viewer package).
+                                    --browser: noVNC in your web browser (needs you
+                                    logged in to the portal there). --rdp: RDP through
+                                    IsardVDI's gateway with FreeRDP (freerdp3-x11) or
+                                    Remmina; the desktop needs RDP enabled and its
+                                    WireGuard interface. USB devices, drives, printers
+                                    and smartcards are never shared with the desktop.
+                                    The clipboard is shared only with your own desktops;
+                                    --clipboard shares it with a student's too (they
+                                    could then read what you copy).
+    apikey create [--from-browser] [--days N]
+                                    Create an API key (default 90 days, max 365) and use
+                                    it instead of SAML logins. IsardVDI allows one login
+                                    session per user, so every CLI login logs your web
+                                    browser out; an API key doesn't. --from-browser:
+                                    use the portal session of this computer's web browser
+                                    (open the portal first) instead of signing in, so the
+                                    browser stays logged in; if none is found, paste the
+                                    session cookie. In its last 30 days the key renews
+                                    itself the same way whenever the portal is open.
+    apikey status                   Show the local key's and the server's key expiry.
+    apikey print                    Write the key to stdout, for scripts that call the API
+                                    themselves: ISARD_KEY=\$(isardvdi apikey print)
+    apikey qr [--window]            Show the key as a QR code for the mIsardVDI phone app
+                                    (Scan QR code). On the terminal, wiped when you press
+                                    Enter; in a window if the terminal is too small (or
+                                    --window). Needs qrencode. Anyone who sees it has the key.
+    apikey revoke                   Delete the local key and the server's record of it.
+    apikey pull [--from [USER@]HOST]
+                                    Copy the other computer's API key here, over the SSH
+                                    link of 'web link' (IsardVDI keeps one key per account:
+                                    a key created here would stop the other computer's).
+    media list                      Your media plus media shared with you (name, kind,
+                                    status, mine/shared, id).
+    media status <name|id>          One media item as JSON (status, download progress).
+    media add <name> <https-url> [--kind iso|floppy] [--no-wait]
+                                    Register a media. IsardVDI has no upload: the server
+                                    downloads the URL itself, so it must be reachable from
+                                    the internet (e.g. a presigned S3 link). Waits until
+                                    "Downloaded" (see ISARDVDI_MEDIA_TIMEOUT).
+    media installs [FILTER]         OS profiles for --os (win10, win11, ubuntu24.04, ...).
+    media desktop <media> <desktop-name> --os ID [--memory GB] [--vcpus N] [--disk GB]
+                  [--bus sata|virtio|ide|default] [--boot iso|disk|pxe] [--net ID[,ID]]
+                                    New desktop that boots from the media, to install an
+                                    OS. Defaults: 4 GB, 2 vCPU, 40 GB, sata (Windows Setup
+                                    has no virtio driver), boot iso, net default.
+    template list                   Your templates (name, enabled, status, id).
+    template create <desktop> <template-name> [--group NAME|ID]... [--disabled]
+                                    Make a template from a stopped desktop and share it with
+                                    each --group (repeatable). The disk is copied as it is.
+    update [--check]                Install the newest version from GitHub (in a git clone:
+                                    git pull). --check only says whether there is one. In a
+                                    terminal, isardvdi also says so once a day.
+    version, --version              The installed version (its commit).
+    forget                          Delete every secret stored on this computer (API key,
+                                    token, VPN config, saved Microsoft sign-in). Use it
+                                    before leaving a shared computer.
+    help, -h, --help                This help.
+
+DESKTOP NAME MATCHING
+    A <desktop> argument is matched as either an exact UUID, or a case-insensitive
+    substring of the desktop name. "hermes" matches "hermes DAW2 server".
+    If a substring matches more than one desktop, the candidates are listed and
+    the command exits 1.
+    status, start, stop, extend, ssh and console also take a student's desktop as
+    <deployment> <student>: isardvdi start "ASIX.1" abdellah.
+
+ENVIRONMENT
+    ISARDVDI_PASSWORD        Optional: auto-fills the Microsoft password for ONE login run
+                             (never stored). Leave unset to type it in the browser.
+    ISARDVDI_KEYRING=0       Keep the API key and token in private files instead of the
+                             system keyring (for WSL or servers without a desktop session;
+                             without a running keyring this happens by itself).
+    ISARDVDI_UPDATE_CHECK    0: never look for a newer version (the daily notice).
+    ISARDVDI_START_TIMEOUT   Seconds to wait for a desktop to start (or stop) in
+                             start, ssh, console, rename --restart and
+                             deployment --wait. Default: 180.
+    ISARDVDI_MEDIA_TIMEOUT   Seconds 'media add' waits for the download. Default: 3600.
+    ISARDVDI_VPN_MTU         MTU written into the VPN config by 'vpn config' and
+                             'vpn reload' (1280-1500; 0 keeps the server's 1420).
+                             Default: 1280 on WSL, whose NAT drops bigger tunnel
+                             packets (SSH hangs at key exchange); else the server's.
+    SSH_USER                 Default username for 'isardvdi ssh'. Overrides the
+                             "isard" fallback and is itself overridden by '-l USER'.
+                             Read from the config file by default.
+
+FILES
+    $CONF_FILE
+        URL, USERNAME (account hint), SSH_USER. Mode 600.
+    $PROFILE_DIR
+        Browser profile holding the Microsoft single sign-on, so the JWT refreshes
+        without a password. It can sign in to your whole Microsoft account, not only
+        IsardVDI: treat it like a saved password ('isardvdi forget' deletes it).
+    API key and login token
+        Kept in the system keyring (Secret Service: GNOME Keyring, KWallet) when
+        there is one, else in $APIKEY_FILE and $TOKEN_FILE (mode 600).
+        The token is a cached SAML login, refreshed 5 minutes before it expires
+        and not used while an API key exists. IsardVDI does not check API keys
+        against the server's record, so a key keeps working until it expires
+        even after 'apikey revoke' — treat it as a secret.
+    $VPN_FILE
+        WireGuard config (\`Address\`, \`PrivateKey\`, peer info). Mode 600.
+        This file contains a private key — treat it as a secret.
+
+EXAMPLES
+    isardvdi init
+    isardvdi list
+    isardvdi start hermes
+    isardvdi ssh hermes
+    isardvdi ssh hermes -l ubuntu -- -p 2222
+    ISARDVDI_START_TIMEOUT=300 isardvdi ssh hermes
+    isardvdi vpn up
+    isardvdi deployment start "ASIX2" --group 26-27_ASIX2 --wait
+    isardvdi deployment stop "Ubuntu 24 server ASIX.1" -y
+    isardvdi bastion on "Ubuntu 24 server ASIX.1"
+    isardvdi ssh "ASIX.1" abdellah
+    isardvdi media add "tiny11 Core x64" "https://s3.example.com/bucket/tiny11.iso?X-Amz-..."
+    isardvdi media desktop tiny11 "Install tiny11" --os win11
+    isardvdi template create "Install tiny11" "Practica install tiny11" --group 26-27_ASIX1
+
+EXIT STATUS
+    0  Success.
+    1  Any error (no match, bad credentials, server error, timeout, ...).
+    75 A temporary failure (no answer, server error): worth trying again.
+
+SEE ALSO
+    isardvdi(1), wg-quick(8), ssh(1)
+EOF
+}
+
+# Sourced (the tests do: source bin/isardvdi) the file only defines its functions.
+[[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
+
+cmd="${1:-help}"
+if [[ $# -gt 0 ]]; then shift; fi
+# The MCP adapter must never open a browser, renew keys or start another SSO session.
+# Use the existing portal-token path so HTTP 401 cannot trigger a login either.
+if [[ "$cmd" == list && "${1:-}" == --cached-json ]]; then
+    secure_conf
+    PORTAL_JWT=$(get_jwt --cached)
+    list_desktops_json | jq -ce 'if type == "array" then map({id,name,status,ip}) else error("Invalid desktop list") end'
+    exit 0
+fi
+case "$cmd" in
+    help|-h|--help) ;;
+    *)  secure_conf
+        migrate_secrets
+        # Not for 'vpn status' either: the tray asks it each time its menu opens.
+        case "$cmd ${1:-}" in
+            "init "*|"login "*|"apikey "*|"api-key "*|"forget "*|"vpn status"|"update "*|"version "*|"--version "*) ;;
+            *) apikey_auto_renew; apikey_expiry_warning; update_notice || true ;;
+        esac ;;
+esac
+case "$cmd" in
+    init)            cmd_init "$@" ;;
+    login)           cmd_login "$@" ;;
+    list|ls)         cmd_list "$@" ;;
+    status)          cmd_status "$@" ;;
+    start)           cmd_start "$@" ;;
+    stop)            cmd_stop "$@" ;;
+    rename)          cmd_rename "$@" ;;
+    extend)          cmd_extend "$@" ;;
+    ssh)             cmd_ssh "$@" ;;
+    tunnel|forward)  cmd_tunnel "$@" ;;
+    viewer|spice)    cmd_viewer "$@" ;;
+    get)             [[ $# -ge 1 ]] || die "Usage: isardvdi get </api/path>"
+                     out=$(api_get "$1")   # JSON is re-printed by jq (which escapes control characters)
+                     if jq -e . >/dev/null 2>&1 <<< "$out"; then jq . <<< "$out"; else sanitize "$out"; echo; fi ;;
+    vpn)             cmd_vpn "$@" ;;
+    vpn-config)      cmd_vpn_config "$@" ;;
+    vpn-reload|vpn-restart) cmd_vpn_reload "$@" ;;
+    deployments|deps) cmd_deployments "$@" ;;
+    deployment|dep)  cmd_deployment "$@" ;;
+    bastion)         cmd_bastion "$@" ;;
+    web)             cmd_web "$@" ;;
+    schedule|schedules|sched) cmd_schedule "$@" ;;
+    students)        cmd_students "$@" ;;
+    console)         cmd_console "$@" ;;
+    apikey|api-key)  cmd_apikey "$@" ;;
+    media)           cmd_media "$@" ;;
+    template|templates) cmd_template "$@" ;;
+    forget)          cmd_forget "$@" ;;
+    update|self-update|upgrade) cmd_update "$@" ;;
+    version|--version|-V) cmd_version ;;
+    help|-h|--help)  cmd_help ;;
+    *) err "Unknown command: $cmd"; cmd_help; exit 1 ;;
+esac
